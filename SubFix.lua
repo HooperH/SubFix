@@ -24,7 +24,7 @@ v2.0.0 - 2026-03-18
 -- 顶部加载 utf8 库（达芬奇内置，安全容错）
 pcall(require, "utf8")
 
-SUBFIX_VERSION = "3.4.4"
+SUBFIX_VERSION = "3.5.0"
 
 -- 全程启动计时基准（用全局，避免主 chunk local 数量再次逼近 200 上限）
 _subfix_clock = bmd.gettime or os.clock
@@ -6675,7 +6675,7 @@ local function get_subtitle_track_type_and_count(timeline)
         end
     end
 
-    return "subtitle", 0
+    return "subtitle", 0, "无法读取字幕轨道数"
 end
 
 local function get_subtitle_track_items(track_index, timeline_override)
@@ -13694,6 +13694,424 @@ function resolve_subtitle_navigation_timecode(row, timeline)
     return frames_to_timecode(target_frame, fps), target_frame
 end
 
+-- ========== 多时间线字幕搜索 ==========
+SUBFIX_TIMELINE_SEARCH = {}
+
+function SUBFIX_TIMELINE_SEARCH.scan(selected, query, results, progress)
+    local needle = query:lower()
+    local failed = 0
+    for index, entry in ipairs(selected) do
+        progress(index, entry)
+        local timeline = entry.timeline
+        local kind, count, count_error = get_subtitle_track_type_and_count(timeline)
+        if count_error then
+            failed = failed + 1
+        else
+            for track = 1, count do
+                local ok, clips = pcall(function() return timeline:GetItemListInTrack(kind, track) end)
+                if ok and type(clips) == "table" then
+                    for i, clip in ipairs(clips) do
+                        local read, name = pcall(function() return clip:GetName() end)
+                        if not read or type(name) ~= "string" then
+                            failed = failed + 1
+                        elseif name:lower():find(needle, 1, true) then
+                            results[#results + 1] = {entry = entry, track = track, clip = clip, text = name}
+                        end
+                        if i % 64 == 0 then progress(index, entry) end
+                    end
+                else
+                    failed = failed + 1
+                end
+            end
+        end
+    end
+    return failed
+end
+
+function SUBFIX_TIMELINE_SEARCH.selection_memory(project)
+    local project_id = SUBFIX_SUBTITLE_FADES.item_id(project)
+    local home = os.getenv("HOME") or os.getenv("USERPROFILE")
+    local root = os.getenv("SUBFIX_DATA_ROOT")
+    if not root or root == "" then root = home and join_path(home, "Library/Application Support/SubFix") end
+    if not root or not project_id then return nil, function() return false end end
+    if root:sub(1, 2) == "~/" and home then root = join_path(home, root:sub(3)) end
+    local directory = join_path(root, "timeline-search")
+    local filename = project_id:gsub("[^%w_-]", function(c) return string.format("%%%02X", c:byte()) end)
+    local path = join_path(directory, filename .. ".json")
+    local previous = read_text_file(path)
+    local ids = previous and decode_json_text(previous)
+    local remembered
+    if type(ids) == "table" and previous:match("^%s*%[") then
+        remembered = {}
+        for _, id in ipairs(ids) do
+            if type(id) ~= "string" then remembered = nil; break end
+            remembered[id] = true
+        end
+    end
+
+    local function save(selected)
+        local selected_ids = {}
+        for _, entry in ipairs(selected) do
+            if not entry.id then return false end
+            selected_ids[#selected_ids + 1] = entry.id
+        end
+        table.sort(selected_ids)
+        local content = json_encode_value(selected_ids)
+        if content == previous then return true end
+        bmd.createdir(directory)
+        local temp = path .. "." .. bmd.createuuid() .. ".tmp"
+        local file = io.open(temp, "wb")
+        if not file then return false end
+        local written = file:write(content)
+        local closed = file:close()
+        if not written or not closed or not os.rename(temp, path) then
+            os.remove(temp)
+            return false
+        end
+        previous = content
+        return true
+    end
+    return remembered, save
+end
+
+function SUBFIX_TIMELINE_SEARCH.open(owner)
+    local function current_project()
+        local r = get_resolve()
+        return r and r:GetProjectManager():GetCurrentProject()
+    end
+    local project = current_project()
+    if not project then update_shared_status(owner, "请先打开 Resolve 项目"); return end
+    local function same_object(a, b)
+        if not a or not b then return false end
+        if a == b then return true end
+        local id = SUBFIX_SUBTITLE_FADES.item_id(a)
+        return id ~= nil and id == SUBFIX_SUBTITLE_FADES.item_id(b)
+    end
+    local search_box = find_window_item(owner, "SearchBox", "MiniSearchBox")
+    local dialog = dispatcher:AddWindow({
+        ID = "MultiTimelineSearch", WindowTitle = "多时间线字幕搜索",
+        Geometry = SUBFIX_WINDOW_GEOMETRY.centered_geometry({220, 140, 800, 470})
+    }, ui:VGroup{
+        ContentsMargins = {10, 10, 10, 4}, Spacing = 6,
+        ui:HGroup{Weight = 0,
+            ui:LineEdit{ID = "Query", PlaceholderText = "输入字幕关键词", Text = search_box and search_box.Text or "",
+                Events = {ReturnPressed = true, TextChanged = true}},
+            ui:Button{ID = "Search", Text = "搜索", Weight = 0}},
+        ui:HGroup{Spacing = 8,
+            ui:VGroup{Weight = 1,
+                ui:LineEdit{ID = "TimelineFilter", PlaceholderText = "搜索时间线名称", Weight = 0,
+                    ToolTip = "按名称筛选，已勾选的时间线会保留", Events = {TextChanged = true}},
+                ui:Tree{ID = "Scope", Events = {ItemChanged = true}},
+                ui:HGroup{Weight = 0, ui:Button{ID = "All", Text = "全选"}, ui:Button{ID = "None", Text = "清空选择"}}},
+            ui:VGroup{Weight = 3,
+                ui:Tree{ID = "Hits", ExpandsOnDoubleClick = false,
+                    Events = {ItemClicked = true, ItemDoubleClicked = true, ItemCollapsed = true, ItemExpanded = true}},
+                ui:HGroup{Weight = 0, ui:HGap(0, 1),
+                    ui:Button{ID = "Prev", Text = "上一页", Weight = 0},
+                    ui:Label{ID = "Page", Text = "", Weight = 0},
+                    ui:Button{ID = "Next", Text = "下一页", Weight = 0}}}},
+        ui:HGroup{Weight = 0, Spacing = 6,
+            ui:Label{ID = "Status", Text = "勾选要搜索的时间线，再输入关键词。", Weight = 1, WordWrap = true},
+            ui:Button{ID = "ConfirmJump", Text = "放弃当前预览并跳转", Visible = false, Weight = 0}}
+    })
+    local widgets = dialog:GetItems()
+    local scope, hits = widgets.Scope, widgets.Hits
+    scope.ColumnCount = 1
+    hits.ColumnCount = 2
+    hits:SetHeaderLabels({"时间线 / 字幕轨", "字幕"})
+    for column, width in ipairs({165, 425}) do hits.ColumnWidth[column - 1] = width end
+    for _, tree in ipairs({scope, hits}) do
+        tree.RootIsDecorated = tree == hits
+        tree.SortingEnabled = false
+        tree.AlternatingRowColors = true
+    end
+    local entries = {}
+    local remembered, remember_selection = SUBFIX_TIMELINE_SEARCH.selection_memory(project)
+    local active = project:GetCurrentTimeline()
+    local active_id = SUBFIX_SUBTITLE_FADES.item_id(active)
+    for i = 1, project:GetTimelineCount() do
+        local timeline = project:GetTimelineByIndex(i)
+        if timeline then
+            local name = timeline:GetName() or "未命名"
+            local id = SUBFIX_SUBTITLE_FADES.item_id(timeline)
+            local checked
+            if remembered then
+                checked = remembered[id] == true
+            else
+                checked = timeline == active or (id ~= nil and id == active_id)
+            end
+            entries[#entries + 1] = {timeline = timeline, id = id, label = i .. " · " .. name,
+                search_name = name:lower(), checked = checked}
+        end
+    end
+    local last_filter
+    local function filter_timelines()
+        local needle = trim(widgets.TimelineFilter.Text or ""):lower()
+        if needle == last_filter then return end
+        last_filter = needle
+        -- Read the live checkboxes before Clear invalidates the visible tree items.
+        for _, entry in ipairs(entries) do
+            if entry.node then
+                entry.checked = entry.node.CheckState[0] == "Checked"
+                entry.node = nil
+            end
+        end
+        scope:Clear()
+        local visible, hidden_checked = 0, 0
+        for _, entry in ipairs(entries) do
+            if needle == "" or entry.search_name:find(needle, 1, true) then
+                local node = scope:NewItem()
+                node.Text[0] = entry.label
+                node.Flags = {ItemIsSelectable = true, ItemIsEnabled = true, ItemIsUserCheckable = true}
+                node.CheckState[0] = entry.checked and "Checked" or "Unchecked"
+                scope:AddTopLevelItem(node)
+                entry.node = node
+                visible = visible + 1
+            elseif entry.checked then
+                hidden_checked = hidden_checked + 1
+            end
+        end
+        local header = needle == "" and "时间线" or string.format("匹配 %d 条", visible)
+        if hidden_checked > 0 then header = header .. string.format(" · 另已选 %d 条", hidden_checked) end
+        scope:SetHeaderLabels({header})
+        widgets.All.Text = needle == "" and "全选" or "全选匹配项"
+        widgets.None.Text = needle == "" and "清空选择" or "取消匹配项"
+        widgets.All.Enabled, widgets.None.Enabled = visible > 0, visible > 0
+    end
+    filter_timelines()
+    local results, page, page_size = {}, 1, 150
+    local timer = ui:Timer{ID = "MultiTimelineSearchTimer", Interval = 10, SingleShot = false}
+    local worker, pending_jump
+    -- The scanner appends each timeline's matches contiguously in track order.
+    local groups, page_groups = {}, {}
+    local function render()
+        pending_jump = nil
+        widgets.ConfirmJump.Visible = false
+        page_groups = {}
+        hits:Clear()
+        if #results == 0 then
+            groups = {}
+        elseif #groups == 0 then
+            for i, hit in ipairs(results) do
+                local group = groups[#groups]
+                if not group or group.entry ~= hit.entry then
+                    group = {entry = hit.entry, first = i, count = 0, collapsed = true}
+                    groups[#groups + 1] = group
+                end
+                group.count = group.count + 1
+            end
+        end
+
+        local total = 0
+        for _, group in ipairs(groups) do
+            group.offset = total
+            total = total + (group.collapsed and 1 or group.count)
+        end
+        local pages = math.ceil(total / page_size)
+        page = math.max(1, math.min(page, pages))
+        local offset = (page - 1) * page_size
+        for _, group in ipairs(groups) do
+            local first = math.max(1, offset - group.offset + 1)
+            local last = math.min(group.collapsed and 1 or group.count, offset + page_size - group.offset)
+            if first <= last then
+                local root = hits:NewItem()
+                root.Text[0] = group.entry.label
+                root.Text[1] = string.format("%d 条字幕", group.count)
+                hits:AddTopLevelItem(root)
+                -- A single page expands in place, so attach all of its children up front.
+                local child_last = #results <= page_size and group.count or last
+                for i = first, child_last do
+                    local hit = results[group.first + i - 1]
+                    local child = hits:NewItem()
+                    child.Text[0], child.Text[1] = "字幕轨 " .. hit.track, hit.text
+                    root:AddChild(child)
+                end
+                root.Expanded = not group.collapsed
+                page_groups[#page_groups + 1] = {root = root, group = group, first = group.first + first - 1}
+            end
+        end
+        widgets.Page.Text = pages > 0 and string.format("%d / %d", page, pages) or ""
+        widgets.Prev.Enabled = page > 1
+        widgets.Next.Enabled = page < pages
+    end
+    local function sync_expansion()
+        -- Native events may arrive after a page change. Read only the current tree.
+        for _, row in ipairs(page_groups) do
+            local collapsed = not row.root.Expanded
+            if collapsed ~= (row.group.collapsed == true) then
+                row.group.collapsed = collapsed
+                if #results > page_size then
+                    page = math.min(page, 1 + math.floor(row.group.offset / page_size))
+                    render()
+                    return
+                end
+            end
+        end
+    end
+    dialog.On.Hits.ItemCollapsed = sync_expansion
+    dialog.On.Hits.ItemExpanded = sync_expansion
+    dialog.On.Hits.ItemClicked = function(ev)
+        local node = get_tree_event_value(ev, {"item", "Item"})
+        if node and hits:IndexOfTopLevelItem(node) >= 0 then
+            node.Expanded = not node.Expanded
+        end
+    end
+
+    local function hit_for_node(node)
+        local parent = node and node:Parent()
+        if not parent then return nil end
+        local group_index = hits:IndexOfTopLevelItem(parent)
+        local row = page_groups[group_index + 1]
+        local child_index = parent:IndexOfChild(node)
+        if row and not row.group.collapsed and child_index >= 0 then
+            return results[row.first + child_index]
+        end
+    end
+    local function stop()
+        worker = nil
+        timer:Stop()
+        widgets.Search.Text = "搜索"
+    end
+    local searched_query, searched_scope
+    local function selected_entries()
+        local selected = {}
+        for _, entry in ipairs(entries) do
+            if entry.node then entry.checked = entry.node.CheckState[0] == "Checked" end
+            if entry.checked then selected[#selected + 1] = entry end
+        end
+        return selected
+    end
+    local function changed()
+        -- Fusion can deliver checkbox notifications after the Search click.
+        if not searched_query then return end
+        if trim(widgets.Query.Text or "") == searched_query then
+            local selected = selected_entries()
+            if #selected == #searched_scope then
+                local same = true
+                for i, entry in ipairs(selected) do
+                    if entry ~= searched_scope[i] then same = false; break end
+                end
+                if same then return end
+            end
+        end
+        searched_query, searched_scope = nil, nil
+        stop()
+        results, page = {}, 1
+        render()
+        widgets.Status.Text = "按回车或点击搜索，查找所选时间线的字幕。"
+    end
+    local function start()
+        if worker then
+            stop()
+            render()
+            widgets.Status.Text = string.format("搜索已停止，目前找到 %d 条字幕。", #results)
+            return
+        end
+        searched_query, searched_scope = nil, nil
+        results, page = {}, 1
+        render()
+        if not same_object(project, current_project()) then
+            widgets.Status.Text = "项目已切换，请重新打开多时间线搜索。"; return
+        end
+        local query = trim(widgets.Query.Text or "")
+        if query == "" then widgets.Status.Text = "请输入字幕关键词。"; return end
+        local selected = selected_entries()
+        if #selected == 0 then widgets.Status.Text = "请至少勾选一条时间线。"; return end
+        remember_selection(selected)
+        searched_query, searched_scope = query, selected
+        worker = coroutine.create(function()
+            return SUBFIX_TIMELINE_SEARCH.scan(selected, query, results, function(index, entry)
+                widgets.Status.Text = string.format("正在搜索 %d/%d · %s　已找到 %d 条", index, #selected, entry.label, #results)
+                coroutine.yield()
+            end)
+        end)
+        widgets.Search.Text = "停止"
+        widgets.Status.Text = "正在搜索…"
+        timer:Start()
+    end
+    register_ui_timer(timer, function()
+        if not worker then return end
+        local ok, failed = coroutine.resume(worker)
+        if coroutine.status(worker) == "dead" then
+            stop()
+            render()
+            if ok then
+                local suffix = failed > 0 and string.format("（有 %d 处无法读取）", failed) or ""
+                widgets.Status.Text = string.format("找到 %d 条字幕%s。", #results, suffix) ..
+                    (#results > 0 and "双击结果可跳转。" or "")
+            else
+                widgets.Status.Text = "搜索中断，已保留部分结果。请重新打开搜索并重试。"
+            end
+        end
+    end)
+    local function check_all(value)
+        for _, entry in ipairs(entries) do
+            if entry.node then entry.node.CheckState[0] = value end
+        end
+    end
+    dialog.On.TimelineFilter.TextChanged = filter_timelines
+    dialog.On.All.Clicked = function() check_all("Checked") end
+    dialog.On.None.Clicked = function() check_all("Unchecked") end
+    dialog.On.Query.TextChanged = changed
+    dialog.On.Scope.ItemChanged = changed
+    dialog.On.Query.ReturnPressed = start
+    dialog.On.Search.Clicked = start
+    dialog.On.Prev.Clicked = function() page = page - 1; render() end
+    dialog.On.Next.Clicked = function() page = page + 1; render() end
+
+    local function jump(hit, confirmed)
+        widgets.ConfirmJump.Visible = false
+        pending_jump = nil
+        if not same_object(project, current_project()) then
+            widgets.Status.Text = "项目已切换，请重新打开多时间线搜索。"; return
+        end
+        local timeline = hit.entry.timeline
+        local valid, frame, fps = pcall(function()
+            if hit.clip:GetName() == hit.text then
+                return tonumber(hit.clip:GetStart()), parse_fps(timeline:GetSetting("timelineFrameRate"))
+            end
+        end)
+        if not valid or not frame then widgets.Status.Text = "这条字幕已变更，请重新搜索。"; return end
+        local switched = not same_object(project:GetCurrentTimeline(), timeline)
+        if switched and not confirmed and (#undo_stack > 0 or #redo_stack > 0 or #PendingChanges > 0
+                or current_preview_source == PREVIEW_SOURCE_HISTORY) then
+            pending_jump = hit
+            widgets.Status.Text = "切换时间线会清除 SubFix 当前的编辑预览和撤销记录。"
+            widgets.ConfirmJump.Visible = true
+            return
+        end
+        local tc = resolve_subtitle_navigation_timecode({start_frame = frame, fps = fps}, timeline)
+        if switched and not project:SetCurrentTimeline(timeline) then
+            widgets.Status.Text = "无法打开这条时间线，请重新搜索。"; return
+        end
+        local ok, located = pcall(function() return timeline:SetCurrentTimecode(tc) end)
+        if switched then
+            -- Keep the editor bound to the new timeline, even if Resolve rejected the timecode.
+            refresh_subtitles(owner)
+        end
+        widgets.Status.Text = ok and located and ("已跳转到 " .. hit.entry.label .. " · " .. tc)
+            or "无法定位到该时间码，请重新搜索。"
+    end
+    dialog.On.Hits.ItemDoubleClicked = function(ev)
+        local node = get_tree_event_value(ev, {"item", "Item"}) or get_selected_tree_node(hits)
+        local hit = hit_for_node(node)
+        if hit then jump(hit, false) end
+    end
+    dialog.On.ConfirmJump.Clicked = function() if pending_jump then jump(pending_jump, true) end end
+    dialog.On.MultiTimelineSearch.Close = function() stop(); dialog:Hide(); dispatcher:ExitLoop() end
+    render()
+    owner.Enabled = false
+    dialog:Show()
+    dispatcher:RunLoop()
+    stop()
+    ui_timer_handlers[tostring(timer.ID)] = nil
+    if not remember_selection(selected_entries()) then
+        update_shared_status(owner, "未能保存本次勾选的时间线")
+    end
+    dialog:Hide()
+    owner.Enabled = true
+end
+
 -- ========== 定位跳转 ==========
 local function go_to_subtitle(target_window, row_override)
     local window = resolve_window(target_window)
@@ -13772,7 +14190,7 @@ local function do_replace()
     end
 
     local find_text = trim(find_input.Text or "")
-    local replace_text = trim(replace_input.Text or "")
+    local replace_text = replace_input.Text or ""
 
     local has_current_rows = type(current_rows) == "table" and #current_rows > 0
     local has_subtitle_map = type(subtitle_data_map) == "table" and next(subtitle_data_map) ~= nil
@@ -13782,8 +14200,6 @@ local function do_replace()
         if status then status:Set("Text", "没有字幕数据") end
         return
     end
-
-    local escaped_find = find_text:gsub("([%%%^%$%(%)%%.%[%]%*%+%-%?])", "%%%1")
 
     if find_text == "" then
         print("[Hooper AI 2.0] 请输入要查找的文字")
@@ -13795,6 +14211,23 @@ local function do_replace()
     local tree = win:Find("SubtitleTree")
     if not tree then return end
 
+    -- Match like the preview, then splice the user's literal text into the original.
+    local needle = find_text:lower()
+    local function replace_matches(text)
+        local folded = text:lower()
+        local first, last = folded:find(needle, 1, true)
+        if not first then return text end
+        local parts, cursor = {}, 1
+        while first do
+            parts[#parts + 1] = text:sub(cursor, first - 1)
+            parts[#parts + 1] = replace_text
+            cursor = last + 1
+            first, last = folded:find(needle, cursor, true)
+        end
+        parts[#parts + 1] = text:sub(cursor)
+        return table.concat(parts)
+    end
+
     local action_label = '替换"' .. find_text .. '"为"' .. replace_text .. '"'
     local mutation_snapshot = prepare_mutation_snapshot(action_label)
     local count = 0
@@ -13804,7 +14237,7 @@ local function do_replace()
         for i, data in ipairs(current_rows) do
             if data and data.text then
                 local old_text = tostring(data.text or "")
-                local new_text = string.gsub(old_text, escaped_find, replace_text)
+                local new_text = replace_matches(old_text)
                 if new_text ~= old_text then
                     report_entries[#report_entries + 1] = report_helpers.format_batch_change_report_line(
                         data.index or i,
@@ -13837,7 +14270,7 @@ local function do_replace()
         for node, data in pairs(subtitle_data_map) do
             if data and data.text then
                 local old_text = tostring(data.text or "")
-                local new_text = string.gsub(old_text, escaped_find, replace_text)
+                local new_text = replace_matches(old_text)
                 if new_text ~= old_text then
                     report_entries[#report_entries + 1] = report_helpers.format_batch_change_report_line(
                         data.index,
@@ -18184,14 +18617,14 @@ local mini_content = ui:VGroup({
             Text = "⚠️ 请先刷新字幕",
             Weight = 1,
             MinimumSize = {60, 20},
-            Alignment = {AlignLeft = true, AlignVCenter = true}
+            Alignment = {AlignHCenter = true, AlignVCenter = true}
         })
     }),
 
         ui:HGroup({
             ID = "MiniSearchRow",
             Weight = 0,
-            Spacing = 0,
+            Spacing = 5,
             MinimumSize = {0, 38},
             MaximumSize = {16777215, 38},
             ui:VGroup({
@@ -18207,6 +18640,10 @@ local mini_content = ui:VGroup({
                     MinimumSize = {0, 32},
                     MaximumSize = {16777215, 32}
                 })
+            }),
+            ui:Button({
+                ID = "MiniMultiSearchBtn", Text = "多时间线", Weight = 0,
+                MinimumSize = {72, 32}, ToolTip = "选择多个时间线搜索字幕"
             })
         }),
 
@@ -18333,6 +18770,10 @@ return ui:VGroup({
                     MinimumSize = {0, 30},
                     MaximumSize = {16777215, 30}
                 })
+            }),
+            ui:Button({
+                ID = "MultiSearchBtn", Text = "多时间线", Weight = 0,
+                MinimumSize = {72, 30}, ToolTip = "选择多个时间线搜索字幕"
             })
         }),
         ui:VGap(0)
@@ -18991,6 +19432,10 @@ function mini_win.On.MiniGenerateSelectionSubtitlesBtn.Clicked(ev)
     run_generate_selection_subtitles_from_subfix(mini_win)
 end
 
+function mini_win.On.MiniMultiSearchBtn.Clicked(ev)
+    SUBFIX_TIMELINE_SEARCH.open(mini_win)
+end
+
 function mini_win.On.MiniSearchBox.TextChanged(ev)
     if suppress_search_change_events then return end
     -- 通过防抖：连续按键/退格时只在停顿后做一次重渲染，避免中间态多次重建树
@@ -19081,6 +19526,10 @@ function win.On.RefreshBtn.Clicked(ev)
 end
 
 -- 搜索框回车
+function win.On.MultiSearchBtn.Clicked(ev)
+    SUBFIX_TIMELINE_SEARCH.open(win)
+end
+
 function win.On.SearchBox.TextChanged(ev)
     if suppress_search_change_events then return end
     -- 同样走防抖，主窗口列表行数也很多时同样受益
