@@ -1,21 +1,21 @@
 {
   "schemaVersion": 1,
   "channel": "stable",
-  "version": "3.4.4",
+  "version": "3.5.0",
   "platform": "macos",
   "arch": "arm64",
-  "publishedAt": "2026-11-28T03:44:45Z",
-  "name": "SubFix v3.4.4",
-  "notes": "极简版打开时更快显示窗口，缩短字幕较多时首次加载和刷新列表的等待时间。",
-  "releaseUrl": "https://github.com/HooperH/SubFix/releases/tag/v3.4.4",
-  "downloadUrl": "https://hooperh.github.io/SubFix/downloads/SubFix-v3.4.4-macOS.pkg",
-  "sizeBytes": 29587152,
+  "publishedAt": "2026-12-03T06:14:12Z",
+  "name": "SubFix v3.5.0",
+  "notes": "新增多时间线字幕搜索。可按名称筛选并批量勾选时间线，SubFix 会按项目记住选择。搜索结果按时间线折叠，单击名称展开，双击字幕即可跳转。批量替换现支持忽略英文大小写查找，并保留替换文字中的空格。",
+  "releaseUrl": "https://github.com/HooperH/SubFix/releases/tag/v3.5.0",
+  "downloadUrl": "https://hooperh.github.io/SubFix/downloads/SubFix-v3.5.0-macOS.pkg",
+  "sizeBytes": 29592477,
   "update": {
-    "url": "https://hooperh.github.io/SubFix/updates/SubFix-update-v3.4.4-full.zip",
-    "sizeBytes": 2410405,
-    "sha256": "1859b9e6d94390165977c8b98bd286e4e145264834b29d6fedc896e548040431",
+    "url": "https://hooperh.github.io/SubFix/updates/SubFix-update-v3.5.0-full.zip",
+    "sizeBytes": 2415653,
+    "sha256": "6b7d952792abe0cdc5b196a3490ff2ee74e9a433517122708664cfd8535d20ab",
     "fallbackUrls": [
-      "https://github.com/HooperH/SubFix/releases/download/v3.4.4/SubFix-update-v3.4.4-full.zip"
+      "https://github.com/HooperH/SubFix/releases/download/v3.5.0/SubFix-update-v3.5.0-full.zip"
     ]
   }
 }
