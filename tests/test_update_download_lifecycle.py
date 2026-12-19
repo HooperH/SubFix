@@ -151,9 +151,10 @@ assert(confirmed and last_status == "已打开完整安装包下载链接")
 ''')
 
 
-@pytest.mark.parametrize("manual", [True, False])
+@pytest.mark.parametrize("mode", ["manual", "official", "backup"])
 @pytest.mark.parametrize("browser_success", [True, False])
-def test_manual_download_button_opens_official_site_and_handles_failure(run_lua, browser_success, manual):
+def test_manual_download_button_opens_official_site_and_handles_failure(run_lua, browser_success, mode):
+    manual = mode == "manual"
     run_lua(QUOTE + UPDATE_FUNCTIONS + r'''
 SUBFIX_WINDOW_GEOMETRY = {centered_geometry = function(value) return value end}
 ui = setmetatable({}, {__index = function() return function(_, definition) return definition end end})
@@ -171,8 +172,9 @@ function dispatcher:AddWindow(_, layout)
     return dialog
 end
 function dispatcher:ExitLoop() end
-''' + f'browser_success = {str(browser_success).lower()}\nmanual = {str(manual).lower()}\n' + r'''
-local url = manual and "https://example.invalid/installer.pkg" or "https://hooperh.github.io/SubFix/download/"
+''' + f'browser_success = {str(browser_success).lower()}\nmanual = {str(manual).lower()}\nmode = "{mode}"\n' + r'''
+local url = manual and "https://example.invalid/installer.pkg" or "https://subfix.xiaohaoh.cn/download/"
+if mode == "backup" then url = "https://hooperh.github.io/SubFix/download/" end
 local payload, failure
 if manual then
     payload = {manual_update_required = true, version = "3.4.1", manual_download_url = url, error = "下载完整安装包"}
@@ -184,7 +186,9 @@ function dispatcher:RunLoop()
     assert(items.SubFixUpdateInstall.Hidden == true)
     assert(items.SubFixUpdateNotes.PlainText == (manual and payload.error or failure))
     assert(items.SubFixUpdateWebsite.Text == (manual and "下载完整安装包" or "官网下载"))
-    dialog.On.SubFixUpdateWebsite.Clicked({})
+    assert(items.SubFixUpdateBackup.Hidden == manual)
+    if mode == "backup" then dialog.On.SubFixUpdateBackup.Clicked({})
+    else dialog.On.SubFixUpdateWebsite.Clicked({}) end
     if not browser_success then
         assert(items.SubFixUpdateNotes.PlainText:find(url, 1, true))
         dialog.On.SubFixUpdateCancel.Clicked({})

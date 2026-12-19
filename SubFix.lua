@@ -24,7 +24,7 @@ v2.0.0 - 2026-03-18
 -- 顶部加载 utf8 库（达芬奇内置，安全容错）
 pcall(require, "utf8")
 
-SUBFIX_VERSION = "3.5.0"
+SUBFIX_VERSION = "3.5.1"
 
 -- 全程启动计时基准（用全局，避免主 chunk local 数量再次逼近 200 上限）
 _subfix_clock = bmd.gettime or os.clock
@@ -23071,7 +23071,7 @@ end
 
 function open_subfix_update_website(url)
     if type(url) ~= "string" or not url:match("^https://[^/%s]+/") or url:find("[%s%c]") then
-        url = "https://hooperh.github.io/SubFix/download/"
+        url = "https://subfix.xiaohaoh.cn/download/"
     end
     local ok, result = pcall(os.execute, "/usr/bin/open " .. shell_quote(url) .. " >/dev/null 2>&1")
     if not ok or (result ~= true and result ~= 0) then
@@ -23090,18 +23090,25 @@ function show_subfix_update_confirm(payload, failure_message)
             ui:HGroup{Weight = 0, Spacing = 8,
                 ui:Button{ID = "SubFixUpdateInstall", Text = "下载并安装", Hidden = failure_message ~= nil or manual, Weight = 1},
                 ui:Button{ID = "SubFixUpdateWebsite", Text = manual and "下载完整安装包" or "官网下载", Weight = 1},
+                ui:Button{ID = "SubFixUpdateBackup", Text = "GitHub 备用", Hidden = not failure_message, Weight = 1},
                 ui:Button{ID = "SubFixUpdateCancel", Text = failure_message and "关闭" or "取消", Weight = 1}
             }
         })
     local action = "cancel"
     function dialog.On.SubFixUpdateInstall.Clicked(ev) action = "install"; dialog:Hide(); dispatcher:ExitLoop() end
-    function dialog.On.SubFixUpdateWebsite.Clicked(ev)
-        local opened, message = open_subfix_update_website(manual and payload.manual_download_url or nil)
+    local function open_download(url)
+        local opened, message = open_subfix_update_website(url)
         if opened then
             action = "website"; dialog:Hide(); dispatcher:ExitLoop()
         else
             dialog:GetItems().SubFixUpdateNotes.PlainText = message
         end
+    end
+    function dialog.On.SubFixUpdateWebsite.Clicked(ev)
+        open_download(manual and payload.manual_download_url or nil)
+    end
+    function dialog.On.SubFixUpdateBackup.Clicked(ev)
+        open_download("https://hooperh.github.io/SubFix/download/")
     end
     function dialog.On.SubFixUpdateCancel.Clicked(ev) dialog:Hide(); dispatcher:ExitLoop() end
     function dialog.On.SubFixUpdateConfirm.Close(ev) dialog:Hide(); dispatcher:ExitLoop() end
@@ -23229,7 +23236,7 @@ function win.On.ModelCenterBtn.Clicked(ev)
 end
 
 function win.On.WebsiteBtn.Clicked(ev)
-    local opened, message = open_subfix_update_website("https://hooperh.github.io/SubFix/")
+    local opened, message = open_subfix_update_website("https://subfix.xiaohaoh.cn/")
     update_shared_status(win, opened and "已打开 SubFix 官网" or message)
 end
 

@@ -28,8 +28,10 @@ import zipfile
 
 REPOSITORY = "HooperH/SubFix"
 RELEASE_API_URL = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
-WEBSITE_URL = "https://hooperh.github.io/SubFix/"
+GITHUB_PAGES_URL = "https://hooperh.github.io/SubFix/"
+WEBSITE_URL = "https://subfix.xiaohaoh.cn/"
 WEBSITE_API_URL = WEBSITE_URL + "updates/latest.json"
+GITHUB_MANIFEST_URL = GITHUB_PAGES_URL + "updates/latest.json"
 UPDATE_CACHE_ROOT = Path.home() / "Library/Caches/SubFix/updates"
 MAX_UPDATE_BYTES = 256 * 1024 * 1024
 MAX_METADATA_BYTES = 1024 * 1024
@@ -255,16 +257,21 @@ def fetch_latest_release(timeout_seconds: float = 5) -> dict[str, Any]:
 def check_for_update(current_version: str, timeout_seconds: float = 10) -> dict[str, Any]:
     parse_version(current_version)
     deadline = time.monotonic() + timeout_seconds
-    for source in ("website", "github"):
+    # Reserve time for Releases even when both static mirrors are unreachable.
+    sources = [(WEBSITE_API_URL, 4.0)]
+    if WEBSITE_API_URL != GITHUB_MANIFEST_URL:
+        sources.append((GITHUB_MANIFEST_URL, 3.0))
+    sources.append((RELEASE_API_URL, 5.0))
+    for url, limit in sources:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        budget = min(4.0 if source == "website" else 5.0, remaining)
+        budget = min(limit, remaining)
         try:
             with _time_limit(budget):
-                if source == "website":
-                    return manifest_to_update_info(_read_json_url(WEBSITE_API_URL, budget), current_version)
-                return release_to_update_info(fetch_latest_release(budget), current_version)
+                if url == RELEASE_API_URL:
+                    return release_to_update_info(fetch_latest_release(budget), current_version)
+                return manifest_to_update_info(_read_json_url(url, budget), current_version)
         except (UpdateError, URLError, OSError, HTTPException, ValueError, UnicodeDecodeError):
             continue
     raise UpdateError("官网和备用更新源暂时无法连接，请稍后重试或前往官网下载")
@@ -629,7 +636,7 @@ def main(argv: list[str] | None = None) -> int:
                 write_progress(args.progress, {"stage": "失败", "message": str(exc)})
             except OSError:
                 pass
-        write_output(getattr(args, "output", None), {"ok": False, "error": str(exc), "manual_download_url": WEBSITE_URL})
+        write_output(getattr(args, "output", None), {"ok": False, "error": str(exc), "manual_download_url": WEBSITE_URL + "download/"})
         return 1
 
 

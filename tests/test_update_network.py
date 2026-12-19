@@ -47,7 +47,7 @@ def test_full_installer_release_is_checked_without_github(monkeypatch, current, 
         return data
     monkeypatch.setattr(updater, "_read_json_url", read)
     result = updater.check_for_update(current)
-    assert calls == ["https://hooperh.github.io/SubFix/updates/latest.json"]
+    assert calls == [updater.WEBSITE_URL + "updates/latest.json"]
     assert result["version"] == "3.4.0"
     assert result["update_available"] is available
     assert "zip_url" not in result
@@ -75,7 +75,7 @@ def test_github_full_installer_release_prompts_manual_upgrade():
 def test_failed_website_and_installer_only_github_complete_check(monkeypatch, tmp_path):
     pkg = "https://github.com/HooperH/SubFix/releases/download/v3.4.1/SubFix-v3.4.1-macOS.pkg"
     def read(url, timeout):
-        if url == updater.WEBSITE_API_URL:
+        if url in (updater.WEBSITE_API_URL, updater.GITHUB_MANIFEST_URL):
             raise URLError("offline")
         assert url == updater.RELEASE_API_URL
         return {"tag_name": "v3.4.1", "assets": [
@@ -150,7 +150,34 @@ def test_failed_website_falls_back_to_github_without_false_no_update(monkeypatch
     monkeypatch.setattr(updater, "urlopen", fetch)
     with pytest.raises(updater.UpdateError, match="官网"):
         updater.check_for_update("3.4.0")
-    assert calls == [updater.WEBSITE_API_URL, updater.RELEASE_API_URL]
+    assert calls == [updater.WEBSITE_API_URL, updater.GITHUB_MANIFEST_URL, updater.RELEASE_API_URL]
+
+
+@pytest.mark.parametrize("success_index", [0, 1, 2])
+def test_regional_source_then_pages_then_release_api(monkeypatch, success_index):
+    primary = "https://subfix.xiaohaoh.cn/updates/latest.json"
+    assert updater.WEBSITE_API_URL == primary
+    endpoints = [primary, "https://hooperh.github.io/SubFix/updates/latest.json", updater.RELEASE_API_URL]
+    calls = []
+
+    def read(url, timeout):
+        calls.append(url)
+        if url != endpoints[success_index]:
+            if url == primary:
+                return {"error": "invalid response"}
+            raise URLError("unreachable")
+        if url == updater.RELEASE_API_URL:
+            return {"tag_name": "v3.5.0", "assets": [
+                {"name": "SubFix-update-v3.5.0-full." + ext,
+                 "browser_download_url": "https://github.com/HooperH/SubFix/update." + ext}
+                for ext in ("zip", "sha256")
+            ]}
+        return manifest("3.5.0")
+
+    monkeypatch.setattr(updater, "_read_json_url", read)
+    result = updater.check_for_update("3.4.4")
+    assert result["ok"] and result["version"] == "3.5.0"
+    assert calls == endpoints[:success_index + 1]
 
 
 def test_malformed_website_uses_valid_github_fallback(monkeypatch):
