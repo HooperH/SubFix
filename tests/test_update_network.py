@@ -180,6 +180,61 @@ def test_regional_source_then_pages_then_release_api(monkeypatch, success_index)
     assert calls == endpoints[:success_index + 1]
 
 
+@pytest.mark.parametrize("case", ["digest", "no_digest", "site_offline", "bad_zip"])
+def test_release_api_prefers_official_files_and_keeps_github_as_backup(monkeypatch, tmp_path, case):
+    body = archive_bytes("3.5.2")
+    checksum = hashlib.sha256(body).hexdigest()
+    name = "SubFix-update-v3.5.2-full"
+    github = "https://github.com/HooperH/SubFix/releases/download/v3.5.2/" + name
+    site = "https://subfix.xiaohaoh.cn/updates/" + name
+    assets = [{"name": name + ext, "browser_download_url": github + ext}
+              for ext in (".zip", ".sha256")]
+    if case in ("digest", "bad_zip"):
+        assets[0]["digest"] = "sha256:" + checksum
+    calls = []
+
+    def fetch(request, **kwargs):
+        url = request.full_url
+        calls.append(url)
+        if url in (updater.WEBSITE_API_URL, updater.GITHUB_MANIFEST_URL):
+            raise URLError("manifest timeout")
+        if url == updater.RELEASE_API_URL:
+            return Response(json.dumps({"tag_name": "v3.5.2", "assets": assets}).encode(), url=url)
+        if case == "site_offline" and url.startswith(site):
+            raise TimeoutError("The read operation timed out")
+        if case == "bad_zip" and url == site + ".zip":
+            return Response(b"corrupt", url=url)
+        return Response(checksum.encode() if url.endswith(".sha256") else body, url=url)
+
+    monkeypatch.setattr(updater, "urlopen", fetch)
+    info = updater.check_for_update("3.5.1")
+    assert info["zip_url"] == site + ".zip"
+    assert info["fallback_urls"] == [github + ".zip"]
+    result = updater.download_update(
+        zip_url=info["zip_url"], version=info["version"], fallback_urls=info["fallback_urls"],
+        sha256=info.get("sha256"), sha256_url=info.get("sha256_url"), cache_root=tmp_path)
+    assert Path(result["archive_path"]).read_bytes() == body
+    assert calls[:3] == [updater.WEBSITE_API_URL, updater.GITHUB_MANIFEST_URL, updater.RELEASE_API_URL]
+    assert calls[3:] == {
+        "digest": [site + ".zip"],
+        "no_digest": [site + ".sha256", site + ".zip"],
+        "site_offline": [site + ".sha256", github + ".sha256", site + ".zip", github + ".zip"],
+        "bad_zip": [site + ".zip", github + ".zip"],
+    }[case]
+
+
+@pytest.mark.parametrize("digest", ["sha256:broken", "sha512:" + "a" * 64, 123])
+def test_invalid_release_zip_digest_cannot_downgrade_to_unverified_download(digest):
+    name = "SubFix-update-v3.5.2-full"
+    base = "https://github.com/HooperH/SubFix/releases/download/v3.5.2/" + name
+    release = {"tag_name": "v3.5.2", "assets": [
+        {"name": name + ".zip", "browser_download_url": base + ".zip", "digest": digest},
+        {"name": name + ".sha256", "browser_download_url": base + ".sha256"},
+    ]}
+    with pytest.raises(updater.UpdateError, match="校验值"):
+        updater.release_to_update_info(release, "3.5.1")
+
+
 def test_malformed_website_uses_valid_github_fallback(monkeypatch):
     github = {"tag_name": "v3.4.1", "assets": [
         {"name": "SubFix-update-v3.4.1." + suffix,

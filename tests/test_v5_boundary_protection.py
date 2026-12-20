@@ -1,5 +1,7 @@
 """Preserve aligned words and pauses through the complete timing postprocess."""
 
+from __future__ import annotations
+
 from pathlib import Path
 import textwrap
 from types import SimpleNamespace

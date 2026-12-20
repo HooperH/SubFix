@@ -149,6 +149,15 @@ def _manual_update_required(version: str, download_url: str) -> dict[str, Any]:
     }
 
 
+def _release_asset_urls(url: str, version: str, extension: str) -> list[str]:
+    # Only mirror the versioned SubFix assets we publish, never arbitrary URLs.
+    for suffix in ("-full", ""):
+        filename = f"SubFix-update-v{version}{suffix}.{extension}"
+        if url == f"https://github.com/{REPOSITORY}/releases/download/v{version}/{filename}":
+            return [WEBSITE_URL + "updates/" + filename, url]
+    return [url]
+
+
 def release_to_update_info(release: dict[str, Any], current_version: str) -> dict[str, Any]:
     if release.get("draft") is True or release.get("prerelease") is True:
         return {"ok": False, "error": "最新发布不是稳定版"}
@@ -164,32 +173,42 @@ def release_to_update_info(release: dict[str, Any], current_version: str) -> dic
     assets = release.get("assets")
     if not isinstance(assets, list):
         return {"ok": False, "error": "Release 未提供更新资源"}
-    asset_urls = {
-        str(asset.get("name")): str(asset.get("browser_download_url"))
+    by_name = {
+        str(asset.get("name")): asset
         for asset in assets
-        if isinstance(asset, dict) and str(asset.get("browser_download_url") or "").startswith("https://")
+        if isinstance(asset, dict) and isinstance(asset.get("browser_download_url"), str)
+        and asset["browser_download_url"].startswith("https://")
     }
     # 老更新器始终读取默认兼容包；支持完整清单的新更新器优先更新内置 FFmpeg。
-    if all(asset_urls.get(prefix + "-full" + suffix) for suffix in (".zip", ".sha256")):
+    if all(prefix + "-full" + suffix in by_name for suffix in (".zip", ".sha256")):
         prefix += "-full"
-    zip_url = asset_urls.get(prefix + ".zip")
-    sha256_url = asset_urls.get(prefix + ".sha256")
-    if not zip_url or not sha256_url:
+    archive = by_name.get(prefix + ".zip")
+    checksum = by_name.get(prefix + ".sha256")
+    if not archive or not checksum:
         for suffix in ("macOS.pkg", "Full-macOS.zip"):
-            installer_url = asset_urls.get(f"SubFix-v{remote_version}-{suffix}")
-            if installer_url:
-                return _manual_update_required(remote_version, _https_url(installer_url))
+            installer = by_name.get(f"SubFix-v{remote_version}-{suffix}")
+            if installer:
+                return _manual_update_required(remote_version, _https_url(installer["browser_download_url"]))
         return {"ok": False, "error": "Release 缺少更新 ZIP 或 SHA-256 校验文件"}
-    return {
+    urls = _release_asset_urls(_https_url(archive["browser_download_url"]), remote_version, "zip")
+    info = {
         "ok": True,
         "update_available": True,
         "version": remote_version,
         "name": str(release.get("name") or f"SubFix v{remote_version}"),
         "notes": str(release.get("body") or ""),
-        "zip_url": zip_url,
-        "sha256_url": sha256_url,
+        "zip_url": urls[0],
+        "fallback_urls": urls[1:],
+        "sha256_url": _https_url(checksum["browser_download_url"]),
         "manual_download_url": WEBSITE_URL + "download/",
     }
+    # The digest belongs to the chosen ZIP, not to the adjacent .sha256 file.
+    digest = archive.get("digest")
+    if digest is not None:
+        if not isinstance(digest, str) or not digest.startswith("sha256:"):
+            raise UpdateError("Release 更新包校验值格式错误")
+        info["sha256"] = _sha256(digest[7:])
+    return info
 
 
 def manifest_to_update_info(manifest: dict[str, Any], current_version: str) -> dict[str, Any]:
@@ -443,9 +462,16 @@ def download_update(*, zip_url: str, version: str, sha256: str | None = None,
             raise UpdateError("缺少更新包 SHA-256 校验信息")
         with tempfile.TemporaryDirectory(prefix="subfix_update_checksum_") as temp_dir:
             path = Path(temp_dir) / "update.sha256"
-            with _time_limit(10):
-                download_to(sha256_url, path, timeout_seconds=5, max_bytes=4096)
-            sha256 = read_sha256_file(path)
+            sources = _release_asset_urls(_https_url(sha256_url), version, "sha256")
+            for source in sources:
+                try:
+                    with _time_limit(5 if len(sources) > 1 else 10):
+                        download_to(source, path, timeout_seconds=5, max_bytes=4096)
+                    sha256 = read_sha256_file(path)
+                    break
+                except (UpdateError, OSError, UnicodeDecodeError):
+                    if source == sources[-1]:
+                        raise
     checksum = _sha256(sha256)
     root = cache_root if cache_root is not None else UPDATE_CACHE_ROOT
     key = f"{version}-{checksum}"
