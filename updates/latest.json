@@ -1,22 +1,22 @@
 {
   "schemaVersion": 1,
   "channel": "stable",
-  "version": "3.5.1",
+  "version": "3.5.2",
   "platform": "macos",
   "arch": "arm64",
-  "publishedAt": "2026-12-19T18:12:04Z",
-  "name": "SubFix v3.5.1",
-  "notes": "「前往官网」和「官网下载」已切换至 subfix.xiaohaoh.cn。检查更新和下载更新包优先使用新官网，连接失败时自动尝试 GitHub 备用源。",
-  "releaseUrl": "https://github.com/HooperH/SubFix/releases/tag/v3.5.1",
-  "downloadUrl": "https://subfix.xiaohaoh.cn/downloads/SubFix-v3.5.1-macOS.pkg",
-  "sizeBytes": 29592838,
+  "publishedAt": "2026-12-20T06:32:21Z",
+  "name": "SubFix v3.5.2",
+  "notes": "改进插件内更新。使用 GitHub 备用源检查到新版时，优先从 SubFix 官网下载更新包。若版本信息已包含 SHA-256 校验值，直接用它校验文件，否则优先从官网获取校验文件。官网文件不可用时仍可回退到 GitHub。",
+  "releaseUrl": "https://github.com/HooperH/SubFix/releases/tag/v3.5.2",
+  "downloadUrl": "https://subfix.xiaohaoh.cn/downloads/SubFix-v3.5.2-macOS.pkg",
+  "sizeBytes": 29593185,
   "update": {
-    "url": "https://subfix.xiaohaoh.cn/updates/SubFix-update-v3.5.1-full.zip",
-    "sizeBytes": 2415838,
-    "sha256": "dc8e1bde9fe677c3f53436d0a5daee7ef32e77dfcebd27d61a603628fd46a121",
+    "url": "https://subfix.xiaohaoh.cn/updates/SubFix-update-v3.5.2-full.zip",
+    "sizeBytes": 2416202,
+    "sha256": "20d3c4d0defce3adb49b7473cc853d503a1158ae54c0663384eaec68f4ad6277",
     "fallbackUrls": [
-      "https://hooperh.github.io/SubFix/updates/SubFix-update-v3.5.1-full.zip",
-      "https://github.com/HooperH/SubFix/releases/download/v3.5.1/SubFix-update-v3.5.1-full.zip"
+      "https://hooperh.github.io/SubFix/updates/SubFix-update-v3.5.2-full.zip",
+      "https://github.com/HooperH/SubFix/releases/download/v3.5.2/SubFix-update-v3.5.2-full.zip"
     ]
   }
 }
