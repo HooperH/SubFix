@@ -24,7 +24,7 @@ v2.0.0 - 2026-03-18
 -- 顶部加载 utf8 库（达芬奇内置，安全容错）
 pcall(require, "utf8")
 
-SUBFIX_VERSION = "3.5.2"
+SUBFIX_VERSION = "3.5.3"
 
 -- 全程启动计时基准（用全局，避免主 chunk local 数量再次逼近 200 上限）
 _subfix_clock = bmd.gettime or os.clock
@@ -132,6 +132,10 @@ function SUBFIX_WINDOW_GEOMETRY.finish_mini_placement(window, initial, screen)
     for i = 1, 4 do
         if geometry[i] ~= initial[i] then return end -- respect a drag or resize
     end
+    -- Qt 的首帧已在 Resolve 屏内时保留原位，避免再次居中造成右跳。
+    if geometry[1] >= screen.x and geometry[2] >= screen.y
+        and geometry[1] + geometry[3] <= screen.x + screen.width
+        and geometry[2] + geometry[4] <= screen.y + screen.height then return end
     local target = SUBFIX_WINDOW_GEOMETRY.center_in_bounds(geometry, screen)
     if math.abs(target[1] - geometry[1]) > 1 or math.abs(target[2] - geometry[2]) > 1 then
         window.Geometry = target
@@ -217,6 +221,10 @@ applied_toggle_item_map = {}      -- tree item -> index in applied_toggle_entrie
 local PENDING_UNCHECKED_MARK = "☐"
 local PENDING_CHECKED_MARK = "☑"
 local SEARCH_VIEW = {
+    preparing_label = "<font color='#FAAD14'>🟠 准备中</font>",
+    completed_label = "<font color='#00AA55'>🟢 已完成</font>",
+    startup_page_size = 14,
+    startup_search_limit = 30,
     large_dataset_threshold = 800,
     max_tree_render_rows = 300,
     search_early_stop_limit = 300,
@@ -355,47 +363,17 @@ function set_normalize_action_running(running)
     end
 end
 
-local function set_load_status_label(is_loaded, text, target_window)
-    -- 完整版的 LoadStatusLabel 已删除（底部「已加载 N 条」更准确）。
-    -- 极简版仍保留 MiniLoadStatusLabel 提醒用户当前状态。
-    if not is_mini_window(target_window) then
-        return
-    end
-
+-- 极简版右上角只显示准备和完成。缓存来源、选区说明和失败原因由提示区展示。
+local function set_load_status_label(target_window, text)
+    if not is_mini_window(target_window) then return end
     local label = find_window_item(target_window, "MiniLoadStatusLabel")
-    if not label then return end
-
-    local html_text = text
-    if html_text and html_text ~= "" then
-        if html_text:find("正在刷新", 1, true) then
-            html_text = "<font color='#FA8C16'>⏳ 刷新中</font>"
-        elseif html_text:find("请先刷新字幕", 1, true) then
-            html_text = "<font color='#FF4D4F'>⚠️ 未刷新</font>"
-        elseif html_text:find("字幕已加载", 1, true) then
-            html_text = "<font color='#00AA55'>✅ 已加载</font>"
-        elseif html_text:find("全片｜", 1, true) or html_text:find("选区｜", 1, true) then
-            html_text = "<font color='#00AA55'>✅ 已加载</font>"
-        end
-    end
-    if not html_text or html_text == "" then
-        if is_loaded then
-            html_text = "<font color='#00AA55'>✅ 已加载</font>"
-        else
-            html_text = "<font color='#FF4D4F'>⚠️ 未刷新</font>"
-        end
-    end
-
-    pcall(function() label.Text = html_text end)
+    if label then pcall(function() label.Text = text end) end
 end
 
-local function set_subtitle_loaded_state(is_loaded, status_text, target_window)
+local function set_subtitle_loaded_state(is_loaded, target_window)
     is_subtitle_loaded = is_loaded
     set_gated_actions_enabled(is_loaded)
-    if is_loaded then
-        set_load_status_label(true, status_text or "<font color='#00AA55'>✅ 字幕已加载</font>", target_window)
-    else
-        set_load_status_label(false, status_text or "<font color='#FF4D4F'>⚠️ 请先刷新字幕</font>", target_window)
-    end
+    set_load_status_label(target_window, is_loaded and SEARCH_VIEW.completed_label or "")
     if type(sync_work_scope_ui) == "function" then
         sync_work_scope_ui(target_window)
     end
@@ -2493,9 +2471,27 @@ local report_helpers = (function()
         return table.concat(html_parts)
     end
 
+    -- 连续相同的字被删去一部分时，普通文本对比无法区分删的是哪一处。
+    local function build_replacement_chunks(original, hits)
+        local chunks, cursor = {}, 1
+        for _, hit in ipairs(hits) do
+            if hit.kept then
+                chunks[#chunks + 1] = {type = "equal", original = original:sub(cursor, hit.first - 1)}
+                chunks[#chunks + 1] = {
+                    type = hit.replacement == "" and "delete" or "replace",
+                    original = original:sub(hit.first, hit.last), updated = hit.replacement
+                }
+                cursor = hit.last + 1
+            end
+        end
+        chunks[#chunks + 1] = {type = "equal", original = original:sub(cursor)}
+        return chunks
+    end
+
     local function render_diff_html(original, updated, options)
         local opts = type(options) == "table" and options or {}
-        local chunks = build_char_diff_segments(original, updated)
+        local chunks = opts.replacements and build_replacement_chunks(original, opts.replacements)
+            or build_char_diff_segments(original, updated)
         local original_segments = build_diff_side_segments(chunks, "original", {
             show_placeholders = opts.show_placeholders == true
         })
@@ -2715,6 +2711,7 @@ local report_helpers = (function()
             ),
             render_diff_html(entry.original, entry.updated, {
                 original_label = "原句",
+                replacements = entry.replacements,
                 updated_label = entry.updated_label or "结果"
             })
         }
@@ -2845,6 +2842,17 @@ local report_helpers = (function()
         return entry
     end
 
+    local function format_replacement_context(original, hit)
+        local left = split_text_chars_for_diff(original:sub(1, hit.first - 1))
+        local right = split_text_chars_for_diff(original:sub(hit.last + 1))
+        local before = (#left > 8 and "…" or "") .. table.concat(left, "", math.max(1, #left - 7))
+        local after = table.concat(right, "", 1, math.min(8, #right)) .. (#right > 8 and "…" or "")
+        local from = original:sub(hit.first, hit.last)
+        local to = hit.replacement == "" and "删除" or hit.replacement:gsub(" ", "␣")
+        local change = string.format("【%s → %s】", truncate_text_chars(from, 10), truncate_text_chars(to, 10))
+        return normalize_tree_segment_text(before .. change .. after)
+    end
+
     local function show_batch_result_report(task_name, report_entries, fix_count, options)
         local ui_dispatcher = dispatcher or disp
         if not ui_dispatcher or not ui then
@@ -2884,7 +2892,7 @@ local report_helpers = (function()
         local has_revertable = false
         if type(report_entries) == "table" then
             for _, entry in ipairs(report_entries) do
-                if entry and entry.row_id then
+                if entry and (entry.row_id or entry.replacements) then
                     has_revertable = true
                     break
                 end
@@ -2934,11 +2942,18 @@ local report_helpers = (function()
         end
 
         if has_revertable then
+            local review_window
             report_win.On[revert_btn_id].Clicked = function(ev)
-                -- show_batch_review_dialog 是文件全局函数
-                if type(show_batch_review_dialog) == "function" then
-                    show_batch_review_dialog(task_name, report_entries)
+                if review_window then
+                    review_window:Show()
+                    return
                 end
+                review_window = show_batch_review_dialog(task_name, report_entries, function(refresh)
+                    review_window = nil
+                    if not refresh then return end
+                    local plain, html = build_report_payload(report_entries)
+                    set_textedit_rich_content(report_win:Find("ReportContent_" .. uid), plain, html)
+                end)
             end
         end
 
@@ -2964,6 +2979,7 @@ local report_helpers = (function()
         append_basic_report_entry = append_basic_report_entry,
         show_standard_ai_result_report = show_standard_ai_result_report,
         format_batch_change_report_line = format_batch_change_report_line,
+        format_replacement_context = format_replacement_context,
         show_batch_result_report = show_batch_result_report,
     }
 end)()
@@ -4403,6 +4419,15 @@ function handle_preview_tree_item_clicked(target_window, ev)
     local clicked_row = item and data_map and data_map[item] or nil
     local clicked_row_id = clicked_row and trim_text(clicked_row.id) or ""
 
+    -- 启动预览尚未提交到 current_rows，只接受当前树中带时间码的条目。
+    if SEARCH_VIEW.startup then
+        if clicked_row and clicked_row.start_frame then
+            current_selected_row_id = clicked_row.id
+            return clicked_row
+        end
+        return nil
+    end
+
     local row = clicked_row_id ~= "" and find_row_by_id(clicked_row_id) or nil
     local live_item = row and row.id and row_id_node_map[row.id] or nil
     if tree and live_item then
@@ -4523,6 +4548,7 @@ function prepare_mutation_snapshot(action_label)
     if type(current_rows) ~= "table" or #current_rows == 0 then
         return nil
     end
+    if SEARCH_VIEW and SEARCH_VIEW.resolve_source_ids then SEARCH_VIEW.resolve_source_ids() end
     return build_snapshot_record(action_label)
 end
 
@@ -5112,21 +5138,81 @@ function show_revert_applied_dialog(report_entries)
     revert_dlg:Show()
 end
 
--- ============================================================
--- 精修工具批量结果回顾对话框（与 AI 取消单个修改 UI 等价）
--- 入口：show_batch_review_dialog(task_name, report_entries)
--- - 默认每行勾选 = 保留修改；取消勾选 = 还原原文/原帧
--- - 支持 revert_kind: "text" 还原 row.text；"end_frame" 还原 row.end_frame
--- 故意不加 local，避免顶到 main chunk 200 local 上限
--- ============================================================
-function show_batch_review_dialog(task_name, report_entries)
+-- 报告可能在编辑、刷新或切换时间线后仍开着。只更新本次替换过且内容未变的原行。
+function report_helpers.apply_replacement_choices(entries, checked)
+    local has_rows = current_rows and #current_rows > 0
+    local live_rows, updates = {}, {}
+    if has_rows then
+        for _, row in ipairs(current_rows) do live_rows[row] = true end
+    else
+        for node, row in pairs(subtitle_data_map or {}) do live_rows[row] = node end
+    end
+
+    local kept, reverted, skipped = 0, 0, 0
+    local changed = false
+    for _, entry in ipairs(entries) do
+        local row = entry.target_row
+        if not live_rows[row] or row.text ~= entry.updated then
+            entry.status = "字幕已更改或已移除，已跳过"
+            skipped = skipped + 1
+        else
+            -- 始终按原句的位置重建一次，连续命中、删除、变长替换都不需要修正偏移。
+            local parts, cursor, count = {}, 1, 0
+            for _, hit in ipairs(entry.replacements) do
+                hit.kept = checked[hit]
+                if hit.kept then
+                    parts[#parts + 1] = entry.original:sub(cursor, hit.first - 1)
+                    parts[#parts + 1] = hit.replacement
+                    cursor = hit.last + 1
+                    count = count + 1
+                end
+            end
+            parts[#parts + 1] = entry.original:sub(cursor)
+            entry.updated = table.concat(parts)
+            entry.status = string.format("保留 %d 处，已撤销 %d 处", count, #entry.replacements - count)
+            kept = kept + count
+            reverted = reverted + #entry.replacements - count
+            if row.text ~= entry.updated then
+                row.text = entry.updated
+                update_row_preview_display(row)
+                changed = true
+                if not has_rows then
+                    queue_tree_node_text_update(updates, live_rows[row], row.display_text)
+                end
+            end
+        end
+    end
+
+    if changed then
+        invalidate_search_cache("batch_replace_review")
+        if has_rows then
+            SEARCH_VIEW.render_current_view(active_window or win, {force_rebuild = true})
+        else
+            apply_tree_node_text_updates(win, win:Find("SubtitleTree"), updates)
+        end
+    end
+    local message = string.format("已保留 %d 处替换，已撤销 %d 处", kept, reverted)
+    if skipped > 0 then
+        message = message .. string.format("，跳过 %d 条已更改或移除的字幕", skipped)
+    end
+    update_shared_status(active_window or win, message)
+end
+
+-- 批量替换逐处勾选，其他精修工具仍按行还原文本或结束帧。
+function show_batch_review_dialog(task_name, report_entries, on_reviewed)
     if not report_entries or #report_entries == 0 then return end
 
-    -- 收集有 row_id 的可还原条目
-    local revertable = {}
-    for idx, entry in ipairs(report_entries) do
-        if entry and entry.row_id then
-            revertable[#revertable + 1] = { idx = idx, entry = entry }
+    local per_match = report_entries[1].replacements ~= nil
+    local revertable, checked = {}, {}
+    for _, entry in ipairs(report_entries) do
+        if per_match then
+            for i, hit in ipairs(entry.replacements) do
+                revertable[#revertable + 1] = {entry = entry, hit = hit, index = i}
+                checked[hit] = hit.kept
+            end
+        elseif entry.row_id then
+            revertable[#revertable + 1] = {entry = entry}
+            checked[entry] = true
         end
     end
     if #revertable == 0 then return end
@@ -5139,14 +5225,15 @@ function show_batch_review_dialog(task_name, report_entries)
     local review_dlg = dispatcher:AddWindow({
         ID = dlg_id,
         WindowTitle = title,
-        Geometry = SUBFIX_WINDOW_GEOMETRY.centered_geometry({440, 220, 520, dlg_height}),
+        Geometry = SUBFIX_WINDOW_GEOMETRY.centered_geometry({440, 220, per_match and 620 or 520, dlg_height}),
     },
     ui:VGroup{
         Spacing = 8,
         ContentsMargins = 10,
         ui:Label{
             ID = "BatchReviewHint_" .. dlg_uid,
-            Text = "默认全部保留。取消勾选某行后点「确认取消」即可还原该行。",
+            Text = per_match and "勾选保留替换，取消勾选还原该处原文。点击「应用选择」生效。"
+                or "默认全部保留。取消勾选某行后点「确认取消」即可还原该行。",
             Weight = 0,
             WordWrap = true,
             MinimumSize = {0, 22}
@@ -5163,7 +5250,7 @@ function show_batch_review_dialog(task_name, report_entries)
             ui:HGap(0, 1),
             ui:Button{ ID = "BatchReviewSelectAllBtn_" .. dlg_uid, Text = "全选", Weight = 0, MinimumSize = {72, 28} },
             ui:Button{ ID = "BatchReviewUnselectAllBtn_" .. dlg_uid, Text = "全不选", Weight = 0, MinimumSize = {72, 28} },
-            ui:Button{ ID = "BatchReviewConfirmBtn_" .. dlg_uid, Text = "确认取消", Weight = 0, MinimumSize = {88, 28} },
+            ui:Button{ ID = "BatchReviewConfirmBtn_" .. dlg_uid, Text = per_match and "应用选择" or "确认取消", Weight = 0, MinimumSize = {88, 28} },
             ui:Button{ ID = "BatchReviewCloseBtn_" .. dlg_uid, Text = "关闭", Weight = 0, MinimumSize = {72, 28} }
         }
     })
@@ -5181,53 +5268,54 @@ function show_batch_review_dialog(task_name, report_entries)
     pcall(function() review_tree.RootIsDecorated = false end)
     pcall(function() review_tree.ItemsExpandable = false end)
     pcall(function() review_tree.AlternatingRowColors = true end)
-    pcall(function() review_tree:SetHeaderLabels({"", "行号", "原句", "修改后"}) end)
-    pcall(function() review_tree.ColumnWidth[0] = 28 end)
-    pcall(function() review_tree.ColumnWidth[1] = 42 end)
-    pcall(function() review_tree.ColumnWidth[2] = 210 end)
-    pcall(function() review_tree.ColumnWidth[3] = 210 end)
+    local headers = per_match and {"保留", "行号", "第几处", "原句中的替换"} or {"", "行号", "原句", "修改后"}
+    local widths = per_match and {48, 54, 68, 400} or {28, 42, 210, 210}
+    pcall(function() review_tree:SetHeaderLabels(headers) end)
+    for i, width in ipairs(widths) do
+        pcall(function() review_tree.ColumnWidth[i - 1] = width end)
+    end
 
     local item_map = {}
-    for i, r in ipairs(revertable) do
-        local ok_item, item = pcall(function() return review_tree:NewItem() end)
-        if ok_item and item then
-            r.checked = true
-            set_tree_item_text(item, 0, PENDING_CHECKED_MARK)
-            set_tree_item_text(item, 1, tostring(r.entry.row_label or ""))
-            set_tree_item_text(item, 2, tostring(r.entry.original or ""))
-            set_tree_item_text(item, 3, tostring(r.entry.updated or ""))
-            pcall(function() item.TextColor[0] = {R = 120, G = 235, B = 160, A = 255} end)
-            pcall(function() item.TextColor[2] = {R = 230, G = 180, B = 170, A = 255} end)
-            pcall(function() item.TextColor[3] = {R = 160, G = 230, B = 180, A = 255} end)
-            pcall(function() review_tree:AddTopLevelItem(item) end)
-            item_map[item] = i
-        end
-    end
-    safe_refresh_tree_widget(review_tree)
-
-    local function set_item_checked(item, checked)
-        local ri = item_map[item]
-        if not ri or not revertable[ri] then return end
-        revertable[ri].checked = checked and true or false
-        set_tree_item_text(item, 0, checked and PENDING_CHECKED_MARK or PENDING_UNCHECKED_MARK)
+    local function set_item_checked(item, keep)
+        checked[item_map[item]] = keep
+        set_tree_item_text(item, 0, keep and PENDING_CHECKED_MARK or PENDING_UNCHECKED_MARK)
         pcall(function()
-            item.TextColor[0] = checked
+            item.TextColor[0] = keep
                 and {R = 120, G = 235, B = 160, A = 255}
                 or {R = 210, G = 210, B = 210, A = 255}
         end)
     end
+
+    for _, r in ipairs(revertable) do
+        local ok_item, item = pcall(function() return review_tree:NewItem() end)
+        if ok_item and item then
+            local entry = r.entry
+            item_map[item] = r.hit or entry
+            set_item_checked(item, checked[item_map[item]])
+            set_tree_item_text(item, 1, entry.row_label)
+            if r.hit then
+                set_tree_item_text(item, 2, string.format("%d / %d", r.index, #entry.replacements))
+                set_tree_item_text(item, 3, report_helpers.format_replacement_context(entry.original, r.hit))
+                pcall(function() item.ToolTip[3] = entry.original end)
+            else
+                set_tree_item_text(item, 2, entry.original)
+                set_tree_item_text(item, 3, entry.updated)
+                pcall(function() item.TextColor[2] = {R = 230, G = 180, B = 170, A = 255} end)
+                pcall(function() item.TextColor[3] = {R = 160, G = 230, B = 180, A = 255} end)
+            end
+            pcall(function() review_tree:AddTopLevelItem(item) end)
+        end
+    end
+    safe_refresh_tree_widget(review_tree)
 
     review_dlg.On[tree_key].ItemClicked = function(ev)
         local item = get_tree_event_value(ev, {"item", "Item", "currentItem", "CurrentItem"})
         if not item then item = get_selected_tree_node(review_tree) end
         if not item then return end
         local col = get_tree_event_value(ev, {"column", "Column", "col", "Col"})
-        if tonumber(col) == 0 then
-            local ri = item_map[item]
-            if ri and revertable[ri] then
-                set_item_checked(item, not revertable[ri].checked)
-                safe_refresh_tree_widget(review_tree)
-            end
+        if tonumber(col) == 0 and item_map[item] then
+            set_item_checked(item, not checked[item_map[item]])
+            safe_refresh_tree_widget(review_tree)
         end
     end
 
@@ -5241,11 +5329,21 @@ function show_batch_review_dialog(task_name, report_entries)
         safe_refresh_tree_widget(review_tree)
     end
 
+    local function close_review(refresh)
+        review_dlg:Hide()
+        if on_reviewed then on_reviewed(refresh) end
+    end
+
     review_dlg.On["BatchReviewConfirmBtn_" .. dlg_uid].Clicked = function(ev)
+        if per_match then
+            report_helpers.apply_replacement_choices(report_entries, checked)
+            close_review(true)
+            return
+        end
         local reverted = 0
         local dirty_row_ids = {}
         for _, r in ipairs(revertable) do
-            if not r.checked and r.entry and r.entry.row_id then
+            if not checked[r.entry] then
                 local target_row
                 for _, row in ipairs(current_rows or {}) do
                     if row and row.id == r.entry.row_id then
@@ -5271,7 +5369,7 @@ function show_batch_review_dialog(task_name, report_entries)
             end
         end
 
-        pcall(function() review_dlg:Hide() end)
+        close_review(false)
 
         if reverted > 0 then
             print(string.format("[Hooper AI 2.0] 用户取消了 %d 条「%s」修改", reverted, tostring(task_name or "批量")))
@@ -5279,7 +5377,7 @@ function show_batch_review_dialog(task_name, report_entries)
             -- end_frame 类型需要整树重建以更新时间显示
             local need_rebuild = false
             for _, r in ipairs(revertable) do
-                if not r.checked and (r.entry.revert_kind == "end_frame") then
+                if not checked[r.entry] and (r.entry.revert_kind == "end_frame") then
                     need_rebuild = true
                     break
                 end
@@ -5297,14 +5395,15 @@ function show_batch_review_dialog(task_name, report_entries)
     end
 
     review_dlg.On["BatchReviewCloseBtn_" .. dlg_uid].Clicked = function(ev)
-        pcall(function() review_dlg:Hide() end)
+        close_review(false)
     end
 
     review_dlg.On[dlg_id].Close = function(ev)
-        pcall(function() review_dlg:Hide() end)
+        close_review(false)
     end
 
     review_dlg:Show()
+    return review_dlg
 end
 
 function show_ai_fix_report_window(task_name, fix_count, pending_count, report_entries)
@@ -5682,7 +5781,7 @@ local function get_row_from_tree_selection(target_window)
     return data, selected
 end
 
-render_rows_to_window = function(target_window, rows_override)
+render_rows_to_window = function(target_window, rows_override, read_only)
     local window = resolve_window(target_window)
     local tree = find_window_item(window, "SubtitleTree", "MiniSubtitleTree")
     local rows = type(rows_override) == "table" and rows_override or {}
@@ -5711,9 +5810,12 @@ render_rows_to_window = function(target_window, rows_override)
             if ok_item and item then
                 if add_items then
                     set_text = set_text or item.SetText
-                    set_text(item, 0, "  ✎")
+                    -- 新建节点的编辑列默认为空。只读预览省去每行一次宿主调用。
+                    if not read_only then set_text(item, 0, "  ✎") end
                     set_text(item, 1, row.display_text or "")
                     batch[#batch + 1] = item
+                elseif read_only then
+                    set_tree_item_text(item, 1, row.display_text)
                 else
                     set_preview_tree_node_display_text(item, row.display_text or "")
                 end
@@ -6006,7 +6108,7 @@ local function apply_shared_state_to_window(target_window)
         clear_tree_for_window(window)
     end
 
-    set_subtitle_loaded_state(is_subtitle_loaded, nil, window)
+    set_subtitle_loaded_state(is_subtitle_loaded, window)
     update_shared_status(window, shared_status_text)
 end
 
@@ -6022,7 +6124,7 @@ function apply_lightweight_shared_state_to_window(target_window)
     end
     sync_work_scope_ui(window)
 
-    set_subtitle_loaded_state(is_subtitle_loaded, nil, window)
+    set_subtitle_loaded_state(is_subtitle_loaded, window)
     update_shared_status(window, shared_status_text)
 end
 
@@ -12873,6 +12975,211 @@ function SUBFIX_AUDIO_ALIGN.run(target_window)
     return false
 end
 
+function SEARCH_VIEW.snapshot_dir()
+    local home = os.getenv("HOME")
+    if home and home ~= "" then return home .. "/Library/Caches/SubFix/SubtitleTracks" end
+end
+
+function SEARCH_VIEW.write_cache_file(dir, path, content)
+    -- mktemp 创建仅当前用户可读写的文件。完整写入后再替换，其他窗口不会读到半份数据。
+    local pipe = io.popen("/bin/mkdir -p -m 700 " .. shell_quote(dir)
+        .. " && /usr/bin/mktemp " .. shell_quote(path .. ".XXXXXX"), "r")
+    if not pipe then return end
+    local tmp = pipe:read("*l")
+    pipe:close()
+    if not tmp or tmp:sub(1, #path + 1) ~= path .. "." then return end
+    local file = io.open(tmp, "wb")
+    if file then
+        local written = file:write(content)
+        local closed = file:close()
+        if written and closed and os.rename(tmp, path) then return true end
+    end
+    os.remove(tmp)
+end
+
+-- 只读取已有的 v1 数据文件，正文以字节数分隔。解析不需要连接 Resolve。
+function SEARCH_VIEW.read_snapshot(path, expected_count)
+    local file = io.open(path, "rb")
+    if not file then return end
+    local limit = 16 * 1024 * 1024
+    local data = file:read(limit + 1)
+    file:close()
+    if not data or #data > limit then return end
+    local header = data:sub(1, 256):match("^[^\n]+\n")
+    if not header then return end
+    local saved_count, fps, origin, mode, first_frame, last_frame =
+        header:match("^SubFixSubs1\t(%d+)\t([%d.]+)\t(-?%d+)\t(%a+)\t(-?%d*)\t(-?%d*)\n$")
+    saved_count, fps = tonumber(saved_count), tonumber(fps)
+    if not saved_count or saved_count < 1 or saved_count == math.huge or (expected_count and expected_count ~= saved_count)
+        or not fps or fps <= 0 or fps == math.huge then return end
+    local selection = mode == WORK_SCOPE_MODE_SELECTION
+    local scope = {mode = mode, start_frame = tonumber(first_frame), end_frame = tonumber(last_frame)}
+    if selection then
+        if not scope.start_frame or not scope.end_frame or scope.start_frame >= scope.end_frame then return end
+    elseif mode ~= WORK_SCOPE_MODE_FULL or first_frame ~= "" or last_frame ~= "" then return end
+    local list, by_index = {}, {}
+    local cursor, last = #header + 1, 0
+    while cursor <= #data do
+        local i, first, finish, size, pos = data:match("^(%d+) (-?%d+) (-?%d+) (%d+)\n()", cursor)
+        if not pos then return end
+        i, first, finish, size = tonumber(i), tonumber(first), tonumber(finish), tonumber(size)
+        if i <= last or i > saved_count or finish <= first or pos + size > #data
+            or first == -math.huge or finish == math.huge
+            or (selection and not range_intersects_selection(first, finish, scope))
+            or data:sub(pos + size, pos + size) ~= "\n" then return end
+        local row = {index = #list + 1, source_index = i, fps = fps, start_frame = first,
+            end_frame = finish, text = data:sub(pos, pos + size - 1)}
+        list[#list + 1], by_index[i] = row, row
+        last, cursor = i, pos + size + 1
+    end
+    if #list == 0 or (not selection and #list ~= saved_count) then return end
+    return {rows = list, by_index = by_index, count = saved_count, header = header, selection = selection}
+end
+
+-- 只记住最近一次成功核对的文件名，不按修改时间猜测当前项目，也不复制字幕正文。
+function SEARCH_VIEW.recent_filename(dir)
+    local file = io.open(dir .. "/recent.ref", "rb")
+    if not file then return end
+    local name = file:read(256)
+    file:close()
+    if name and #name < 256 and name:match("^%x+%-%x+%-%d+%-%a+%.v1$") then return name end
+end
+
+function SEARCH_VIEW.remember_snapshot(name)
+    local dir = SEARCH_VIEW.snapshot_dir()
+    if not dir or SEARCH_VIEW.recent_filename(dir) == name then return end
+    local path = dir .. "/recent.ref"
+    if not name then os.remove(path); return end
+    SEARCH_VIEW.write_cache_file(dir, path, name)
+end
+
+function SEARCH_VIEW.recent_snapshot(track)
+    local dir = SEARCH_VIEW.snapshot_dir()
+    local name = dir and SEARCH_VIEW.recent_filename(dir)
+    if not name then return end
+    local index, kind = name:match("%-(%d+)%-(%a+)%.v1$")
+    if tonumber(index) ~= track then return end
+    local snap = SEARCH_VIEW.read_snapshot(dir .. "/" .. name)
+    if not snap or kind ~= (snap.selection and "range" or "full") then return end
+    snap.filename = name
+    return snap
+end
+
+-- 未核对的行只属于这个启动任务。搜索直接读本机快照，绝不写入可编辑的 current_rows。
+function SEARCH_VIEW.render_snapshot(job, window)
+    local query = current_search_query:lower()
+    if job.snapshot_query == query then return end
+    local limit = query == "" and SEARCH_VIEW.startup_page_size or SEARCH_VIEW.startup_search_limit
+    local visible = {}
+    for _, row in ipairs(job.snapshot.rows) do
+        if query == "" or get_row_search_text_lower(row):find(query, 1, true) then
+            row.id = build_row_id(current_track, row.index, row.start_frame, row.end_frame)
+            update_row_preview_display(row)
+            visible[#visible + 1] = row
+            if #visible == limit then break end
+        end
+    end
+    sort_rows_by_timing(visible)
+    local initial = job.cache_preview == nil
+    job.cache_preview, job.snapshot_query = visible, query
+    render_rows_to_window(window, visible, true)
+    if initial then set_mini_subtitle_area_state(window, true) end
+end
+
+function SEARCH_VIEW.prime_recent(window)
+    local ok, snapshot = pcall(SEARCH_VIEW.recent_snapshot, current_track)
+    if not ok or not snapshot then return false end
+    local job = {snapshot = snapshot}
+    if not pcall(SEARCH_VIEW.render_snapshot, job, window) then
+        clear_tree_for_window(window)
+        return false
+    end
+    SEARCH_VIEW.startup = job
+    local label = find_window_item(window, "MiniLoadStatusLabel")
+    if label then
+        pcall(function() label.ToolTip = "可搜索上次加载的字幕。正在核对当前时间线和选区，核对后可跳转和编辑。" end)
+    end
+    return true
+end
+
+function SEARCH_VIEW.discard_snapshot(job, window)
+    job.snapshot, job.snapshot_query, job.cache_preview = nil, nil, nil
+    clear_tree_for_window(window)
+    set_mini_subtitle_area_state(window, false, "正在重新读取字幕…")
+end
+
+function SEARCH_VIEW.read_project_context()
+    local host = get_resolve()
+    if not host then return nil, nil, nil, "无法获取 Resolve" end
+    local pm = host:GetProjectManager()
+    if not pm then return nil, nil, nil, "无法获取 ProjectManager" end
+    local project = pm:GetCurrentProject()
+    if not project then return nil, nil, nil, "没有打开的项目" end
+    local timeline = project:GetCurrentTimeline()
+    if not timeline then return nil, nil, nil, "没有时间线" end
+    return pm, project, timeline
+end
+
+function SEARCH_VIEW.subtitle_cache(project, timeline, track, fps, origin, scope, count)
+    local dir = SEARCH_VIEW.snapshot_dir()
+    local pid = SUBFIX_SUBTITLE_FADES.item_id(project)
+    local tid = SUBFIX_SUBTITLE_FADES.item_id(timeline)
+    if not dir or not pid or not tid or #pid + #tid > 100 then return end
+    local function key(s)
+        return (s:gsub(".", function(c) return string.format("%02x", c:byte()) end))
+    end
+    local selection = scope.mode == WORK_SCOPE_MODE_SELECTION
+    local prefix = key(pid) .. "-"
+    local suffix = "-" .. track .. (selection and "-range" or "-full") .. ".v1"
+    local filename = prefix .. key(tid) .. suffix
+    local path = dir .. "/" .. filename
+    local function header_for(item_count)
+        return table.concat({"SubFixSubs1", item_count, fps, origin, scope.mode,
+            scope.start_frame or "", scope.end_frame or ""}, "\t") .. "\n"
+    end
+    local cache = {filename = filename}
+    function cache.matches(snapshot)
+        return snapshot and snapshot.filename == filename and snapshot.header == header_for(snapshot.count)
+    end
+    local function load_file(source, expected_count)
+        local snapshot = SEARCH_VIEW.read_snapshot(source, expected_count)
+        if not snapshot or snapshot.header ~= header_for(snapshot.count) then return end
+        return snapshot.rows, snapshot.by_index, snapshot.count
+    end
+    function cache.load()
+        return load_file(path, count)
+    end
+    -- 复制时间线会获得新 ID。仅尝试同项目同轨最近的整轨索引，绝不跨时间线直接展示快照。
+    function cache.related(actual_count)
+        if selection or not (bmd and bmd.readdir) then return end
+        local latest, latest_time
+        for _, entry in ipairs(bmd.readdir(dir .. "/" .. prefix .. "*" .. suffix) or {}) do
+            local name = entry.Name or ""
+            local stamp = tonumber(entry.WriteTime) or 0
+            if not entry.IsDir and name ~= filename and name:sub(1, #prefix) == prefix
+                and name:sub(-#suffix) == suffix and name:sub(#prefix + 1, -#suffix - 1):match("^%x+$")
+                and (not latest or stamp > latest_time) then
+                latest, latest_time = name, stamp
+            end
+        end
+        if latest then return load_file(dir .. "/" .. latest, actual_count) end
+    end
+    function cache.save(rows, actual_count)
+        if #rows == 0 then return end
+        local header = header_for(actual_count or count)
+        local parts, total = {header}, #header
+        for _, row in ipairs(rows) do
+            local line = string.format("%d %d %d %d\n", row.source_index, row.start_frame, row.end_frame, #row.text)
+            total = total + #line + #row.text + 1
+            if total > 16 * 1024 * 1024 then return end
+            parts[#parts + 1] = line .. row.text .. "\n"
+        end
+        local content = table.concat(parts)
+        return SEARCH_VIEW.write_cache_file(dir, path, content)
+    end
+    return cache
+end
+
 -- ========== 刷新字幕列表 ==========
 -- SRT 不保存 Resolve 21 的片段淡入淡出；重建前另存，重建后恢复。
 SUBFIX_SUBTITLE_FADES = {}
@@ -13000,12 +13307,20 @@ end
 local function refresh_subtitles(target_window, options)
     local window = resolve_window(target_window)
     options = options or {}
+    local startup = options.startup
+    SEARCH_VIEW.resolve_source_ids = nil
+    if not startup then
+        -- 手动刷新或切换轨道优先，不再恢复旧轨道的加载协程。
+        if SEARCH_VIEW.startup then SEARCH_VIEW.finish_startup() end
+        set_load_status_label(window, SEARCH_VIEW.preparing_label)
+    end
     print("[Hooper AI 2.0] 开始刷新字幕列表...")
-    local refresh_total_started_at = os.clock()
+    local refresh_total_started_at = _subfix_clock()
 
     local function fail_refresh(message, fail_options)
         fail_options = fail_options or {}
         local show_generate_cta = fail_options.show_generate_cta == true
+        if show_generate_cta then pcall(SEARCH_VIEW.remember_snapshot, nil) end
         local placeholder_message = show_generate_cta and "时间线上还没有字幕哦" or message
         invalidate_search_cache("refresh_failed")
         if message and message ~= "" then
@@ -13021,41 +13336,33 @@ local function refresh_subtitles(target_window, options)
             reset_pending_review_session()
         end
         update_undo_redo_button_states()
-        set_subtitle_loaded_state(false, nil, window)
+        set_subtitle_loaded_state(false, window)
         sync_work_scope_ui(window)
         clear_tree_for_window(window)
         set_current_preview_source(PREVIEW_SOURCE_TIMELINE)
         reset_backup_selector_to_placeholder()
-        if options.show_loading_placeholder or show_generate_cta then
-            set_mini_subtitle_area_state(window, false, placeholder_message or "字幕加载失败，请稍后重试", show_generate_cta)
-        end
+        set_mini_subtitle_area_state(window, false, placeholder_message or "字幕加载失败，请稍后重试", show_generate_cta)
         return false
     end
 
+    if startup then startup.fail = fail_refresh end
     update_search_query_from_window(window)
 
-    local resolve = get_resolve()
-    if not resolve then
-        print("[Hooper AI 2.0] 无法获取 Resolve")
-        return fail_refresh("无法获取 Resolve")
+    local ok, pm, project, timeline, context_error = pcall(SEARCH_VIEW.read_project_context)
+    if startup and startup.snapshot then
+        -- 刚唤醒时宿主可能暂时返回空项目。重试之间仍可查缓存，超时走普通失败提示。
+        for attempt = 1, 6 do
+            if ok and pm then break end
+            startup_refresh_timer.Interval = 160
+            coroutine.yield()
+            ok, pm, project, timeline, context_error = pcall(SEARCH_VIEW.read_project_context)
+        end
+        startup_refresh_timer.Interval = 0
     end
-
-    local pm = resolve:GetProjectManager()
-    if not pm then
-        print("[Hooper AI 2.0] 无法获取 ProjectManager")
-        return fail_refresh("无法获取 ProjectManager")
-    end
-
-    local project = pm:GetCurrentProject()
-    if not project then
-        print("[Hooper AI 2.0] 没有打开的项目")
-        return fail_refresh("没有打开的项目")
-    end
-
-    local timeline = project:GetCurrentTimeline()
-    if not timeline then
-        print("[Hooper AI 2.0] 没有时间线")
-        return fail_refresh("没有时间线")
+    if not ok or not pm then
+        local message = context_error or "读取 Resolve 项目失败，请刷新重试"
+        print("[Hooper AI 2.0] " .. message)
+        return fail_refresh(message)
     end
 
     -- 获取帧率
@@ -13091,7 +13398,49 @@ local function refresh_subtitles(target_window, options)
         return fail_refresh("轨道 " .. tostring(current_track) .. " 不存在")
     end
 
-    local fetch_started_at = os.clock()
+    if startup then
+        local track = current_track
+        local project_id = SUBFIX_SUBTITLE_FADES.item_id(project)
+        local timeline_id = SUBFIX_SUBTITLE_FADES.item_id(timeline)
+        startup.is_current = function()
+            local live_project = pm:GetCurrentProject()
+            local live = live_project and live_project:GetCurrentTimeline()
+            if not live or track ~= current_track then return false end
+            if project_id and SUBFIX_SUBTITLE_FADES.item_id(live_project) ~= project_id then return false end
+            if timeline_id then return SUBFIX_SUBTITLE_FADES.item_id(live) == timeline_id end
+            return live == timeline
+        end
+    end
+
+    local preview_limit, first_page = SEARCH_VIEW.startup_search_limit, SEARCH_VIEW.startup_page_size
+    local cache, cached, by_index, saved_count
+    local ok_cache, store = pcall(SEARCH_VIEW.subtitle_cache, project, timeline, current_track,
+        current_fps, tl_start_frame, work_scope)
+    if ok_cache then cache = store end
+    if startup and startup.snapshot then
+        local snapshot = startup.snapshot
+        if cache and cache.matches(snapshot) then
+            cached, by_index, saved_count = snapshot.rows, snapshot.by_index, snapshot.count
+            -- 若获取项目已耗时较长，先处理排队的输入，再开始请求整轨。
+            if _subfix_clock() - refresh_total_started_at >= 0.010 then coroutine.yield() end
+        else
+            -- 项目、时间线或选区变化时，立即撤下上次的结果，保留搜索词。
+            SEARCH_VIEW.discard_snapshot(startup, window)
+        end
+    end
+    if cache and startup and not cached then
+        local loaded, list, index, count = pcall(cache.load)
+        if loaded and list and count > preview_limit then
+            cached, by_index, saved_count = list, index, count
+            startup.snapshot = {rows = list}
+            SEARCH_VIEW.render_snapshot(startup, window)
+            startup.cache_ms = startup.cache_ms or startup_elapsed_ms()
+            coroutine.yield()
+            if not startup.is_current() then return fail_refresh("时间线已切换，请刷新字幕") end
+        end
+    end
+
+    local fetch_started_at = _subfix_clock()
     local items, items_err = get_subtitle_track_items(current_track, timeline)
     if not items then
         print("[Hooper AI 2.0] " .. tostring(items_err))
@@ -13107,10 +13456,10 @@ local function refresh_subtitles(target_window, options)
     end
 
     print("[Hooper AI 2.0] 找到 " .. #items .. " 条字幕")
-    print(string.format("[Hooper AI 2.0] 字幕轨读取耗时: %d ms", math.floor(((os.clock() - fetch_started_at) * 1000) + 0.5)))
+    print(string.format("[Hooper AI 2.0] 字幕轨读取耗时: %d ms", math.floor(((_subfix_clock() - fetch_started_at) * 1000) + 0.5)))
 
     local rows = {}
-    local normalize_started_at = os.clock()
+    local normalize_started_at = _subfix_clock()
 
     -- Looking up a Resolve method on every item incurs a separate host round trip.
     -- Verify that this host's method accepts a different receiver before sharing it.
@@ -13125,33 +13474,197 @@ local function refresh_subtitles(target_window, options)
         end
     end
 
-    -- 遍历字幕
-    for i, item in ipairs(items) do
-        local start_frame = (get_start or item.GetStart)(item) or 0
-        local end_frame = (get_end or item.GetEnd)(item) or 0
+    local staged = startup and (#items > preview_limit or (cached and saved_count == #items))
+    local selection = current_work_scope.mode == WORK_SCOPE_MODE_SELECTION
+    if cached and saved_count ~= #items then
+        cached, by_index = nil, nil
+        SEARCH_VIEW.discard_snapshot(startup, window)
+    end
+    local verified, pending_ids = {}, {}
+    local defer_ids = staged and cache ~= nil
 
-        if current_work_scope.mode ~= WORK_SCOPE_MODE_SELECTION or range_intersects_selection(start_frame, end_frame, current_work_scope) then
-            local name = (get_name or item.GetName)(item) or ""
-
-            -- 计算绝对帧（中心帧）
-            -- 这里的 start_frame/end_frame 视为"绝对帧"，不要再叠加 tl_start_frame
-            local target_abs_frame = math.floor(((tonumber(start_frame) or 0) + (tonumber(end_frame) or 0)) / 2)
-
-            -- The list rebuild assigns final indices, IDs and timecodes after sorting.
-            rows[#rows + 1] = {
-                source_subtitle_id = SUBFIX_SUBTITLE_FADES.item_id(item, get_id),
-                index = i,
-                target_abs_frame = target_abs_frame,
-                fps = current_fps,
-                start_frame = start_frame,
-                end_frame = end_frame,
-                text = name
-            }
+    -- 搜索只需要文字和时间。无论是否首次建缓存，编辑前再向本次实际读取的对象取 ID。
+    local function read_details(row)
+        if row.target_abs_frame then return end
+        local item = items[row.source_index]
+        row.start_frame = row.start_frame or (get_start or item.GetStart)(item) or 0
+        row.end_frame = row.end_frame or (get_end or item.GetEnd)(item) or 0
+        row.target_abs_frame = math.floor((row.start_frame + row.end_frame) / 2)
+        if defer_ids then
+            pending_ids[row] = item
+        else
+            row.source_subtitle_id = SUBFIX_SUBTITLE_FADES.item_id(item, get_id)
         end
     end
 
-    sort_rows_by_timing(rows)
-    print(string.format("[Hooper AI 2.0] 字幕归一化与排序耗时: %d ms", math.floor(((os.clock() - normalize_started_at) * 1000) + 0.5)))
+    -- Resolve 没有字幕内容版本号。优先检查要显示的行，每条只向宿主读取一次。
+    local function verify_cached(i)
+        if verified[i] ~= nil then return verified[i] end
+        local item = items[i]
+        local first = (get_start or item.GetStart)(item) or 0
+        local finish = (get_end or item.GetEnd)(item) or 0
+        if selection and not range_intersects_selection(first, finish, current_work_scope) then
+            if by_index[i] then cache.changed = true end
+            verified[i] = false
+            return false
+        end
+        local text = (get_name or item.GetName)(item) or ""
+        local row = by_index[i]
+        if not row or row.start_frame ~= first or row.end_frame ~= finish or row.text ~= text then
+            cache.changed = true
+            row = {source_index = i, index = row and row.index, fps = current_fps,
+                start_frame = first, end_frame = finish, text = text}
+        end
+        read_details(row)
+        verified[i] = row
+        return row
+    end
+
+    if staged and cache and not selection and not saved_count then
+        local ok, list, index = pcall(cache.related, #items)
+        if ok and list then
+            cached, by_index = list, index
+            -- 抽查包含首尾在内的五个位置。通过后只用索引选候选行，显示前仍逐行核对。
+            for part = 0, 4 do
+                local i = 1 + math.floor((#items - 1) * part / 4)
+                if verify_cached(i) ~= by_index[i] then
+                    cached, by_index = nil, nil
+                    verified, pending_ids = {}, {}
+                    break
+                end
+            end
+            if cached then startup.related_index = true end
+        end
+    end
+
+    local preview_size, new_match = 0, false
+    local function render_preview()
+        local query = current_search_query:lower()
+        if startup.preview_query == query and not new_match then return end
+        local limit = query == "" and first_page or preview_limit
+        local function matches(row)
+            return row and (query == "" or get_row_search_text_lower(row):find(query, 1, true))
+        end
+        local visible, checked = {}, 0
+        for _, candidate in ipairs(cached or rows) do
+            local row = candidate
+            if cached then row = verified[candidate.source_index] end
+            if row == nil and matches(candidate) then
+                row = verify_cached(candidate.source_index)
+                checked = checked + 1
+            end
+            if matches(row) then
+                read_details(row)
+                row.id = build_row_id(current_track, row.index, row.start_frame, row.end_frame)
+                update_row_preview_display(row)
+                visible[#visible + 1] = row
+            end
+            -- 旧选区中的字幕可能已全部移出，一次最多核对一屏。
+            if #visible == limit or checked == limit then break end
+        end
+        sort_rows_by_timing(visible)
+        -- 只有核对过文字和起止帧的原行才可复用，避免首屏闪烁和重复创建控件。
+        local prior = startup.cache_preview
+        local same = prior and #prior == #visible
+        if same then
+            for i, row in ipairs(visible) do
+                if prior[i] ~= row then same = false; break end
+            end
+        end
+        if not same then render_rows_to_window(window, visible, true) end
+        startup.cache_preview, startup.snapshot = nil, nil
+        if not startup.preview_query then
+            if not prior then set_mini_subtitle_area_state(window, true) end
+            startup.preview_ms = startup_elapsed_ms()
+            print(string.format("[Hooper AI 2.0] [STARTUP] 首屏预览就绪: +%d ms", startup_elapsed_ms()))
+        end
+        preview_size, new_match = #visible, false
+        startup.preview_query = query
+        return true
+    end
+
+    -- 每轮只占用一小段 UI 时间，归还事件循环后再处理后续片段。
+    local slice_seconds = cached and 0.010 or 0.018
+    local deadline = _subfix_clock() + slice_seconds
+    local function pause_loading()
+        -- 新读到的匹配在本次让出 UI 前提交，避免多等一个时间片。
+        if new_match then render_preview() end
+        coroutine.yield()
+        -- 搜索词改变后优先绘制，缩短下一批读取，让界面及时响应连续输入。
+        if (startup.preview_query ~= nil or (current_search_query ~= "" and #rows > 0))
+            and render_preview() then
+            deadline = _subfix_clock()
+        else
+            deadline = _subfix_clock() + slice_seconds
+        end
+    end
+
+    if cached then
+        if not startup.is_current() then return fail_refresh("时间线已切换，请刷新字幕") end
+        startup.text_ready = true
+        render_preview()
+        pause_loading()
+        for i = 1, #items do
+            local row = verify_cached(i)
+            if row then
+                row.index = #rows + 1
+                rows[#rows + 1] = row
+                if row ~= by_index[i] and not new_match and preview_size < preview_limit
+                    and startup.preview_query ~= ""
+                    and get_row_search_text_lower(row):find(startup.preview_query, 1, true) then
+                    new_match = true
+                end
+            end
+            if i % 16 == 0 and _subfix_clock() >= deadline then pause_loading() end
+        end
+        if not startup.is_current() then return fail_refresh("时间线已切换，请刷新字幕") end
+        update_search_query_from_window(window)
+    else
+        for i, item in ipairs(items) do
+            -- 选区必须先判断时间范围，不能把范围外的文字放进搜索结果。
+            local start_frame, end_frame
+            if selection then
+                start_frame = (get_start or item.GetStart)(item) or 0
+                end_frame = (get_end or item.GetEnd)(item) or 0
+            end
+            if not selection or range_intersects_selection(start_frame, end_frame, current_work_scope) then
+                local name = (get_name or item.GetName)(item) or ""
+                local row = {
+                    index = #rows + 1, source_index = i, fps = current_fps,
+                    start_frame = start_frame, end_frame = end_frame, text = name
+                }
+                rows[#rows + 1] = row
+                if not staged then
+                    read_details(row)
+                elseif #rows == first_page and not startup.preview_query then
+                    render_preview()
+                    pause_loading()
+                elseif #rows == first_page and startup.preview_query == "" and preview_size < first_page then
+                    new_match = true
+                elseif not new_match and preview_size < preview_limit
+                    and startup.preview_query and startup.preview_query ~= ""
+                    and get_row_search_text_lower(row):find(startup.preview_query, 1, true) then
+                    new_match = true
+                end
+            end
+            if staged and i % 16 == 0 and _subfix_clock() >= deadline then pause_loading() end
+        end
+
+        if staged and #rows > 0 then
+            if not startup.is_current() then return fail_refresh("时间线已切换，请刷新字幕") end
+            startup.text_ready = true
+            update_search_query_from_window(window)
+            render_preview()
+            print(string.format("[Hooper AI 2.0] [STARTUP] 全文搜索就绪: +%d ms", startup_elapsed_ms()))
+            pause_loading()
+            for i, row in ipairs(rows) do
+                read_details(row)
+                if i % 16 == 0 and _subfix_clock() >= deadline then pause_loading() end
+            end
+            if not startup.is_current() then return fail_refresh("时间线已切换，请刷新字幕") end
+            update_search_query_from_window(window)
+        end
+    end
 
     if #rows == 0 then
         print("[Hooper AI 2.0] 当前范围内没有字幕")
@@ -13162,10 +13675,33 @@ local function refresh_subtitles(target_window, options)
         return fail_refresh("当前范围内只有空字幕", {show_generate_cta = true})
     end
 
-    local render_started_at = os.clock()
+    local confirmed_snapshot
+    if cache then
+        if cached and not cache.changed and not startup.related_index then
+            confirmed_snapshot = cache.filename
+        else
+            local ok, saved = pcall(cache.save, rows, #items)
+            if ok and saved then confirmed_snapshot = cache.filename end
+        end
+    end
+    for _, row in ipairs(rows) do row.source_index = nil end
+
+    sort_rows_by_timing(rows)
+    print(string.format("[Hooper AI 2.0] 字幕归一化与排序耗时: %d ms", math.floor(((_subfix_clock() - normalize_started_at) * 1000) + 0.5)))
+
+    local render_started_at = _subfix_clock()
     rebuild_tree_from_rows(rows, window, {skip_sort = true})
+    pcall(SEARCH_VIEW.remember_snapshot, confirmed_snapshot)
+    if defer_ids then
+        SEARCH_VIEW.resolve_source_ids = function()
+            SEARCH_VIEW.resolve_source_ids = nil
+            for row, item in pairs(pending_ids) do
+                row.source_subtitle_id = SUBFIX_SUBTITLE_FADES.item_id(item, get_id)
+            end
+        end
+    end
     pre_delivery_source_timeline = {id = SUBFIX_SUBTITLE_FADES.item_id(timeline), ref = timeline}
-    print(string.format("[Hooper AI 2.0] 字幕树渲染耗时: %d ms", math.floor(((os.clock() - render_started_at) * 1000) + 0.5)))
+    print(string.format("[Hooper AI 2.0] 字幕树渲染耗时: %d ms", math.floor(((_subfix_clock() - render_started_at) * 1000) + 0.5)))
 
     -- 不在这里预渲染另一个窗口（曾经做过双窗口预填充以避免切换卡顿，
     -- 但实测会在初次刷新时多花一倍渲染时间，让用户感觉"刷新很慢"）。
@@ -13183,7 +13719,7 @@ local function refresh_subtitles(target_window, options)
     set_current_preview_source(PREVIEW_SOURCE_TIMELINE)
     reset_backup_selector_to_placeholder()
     update_undo_redo_button_states()
-    if is_mini_window(window) then
+    if is_mini_window(window) and not (startup and startup.preview_query) then
         set_mini_subtitle_area_state(window, true)
     end
 
@@ -13191,13 +13727,20 @@ local function refresh_subtitles(target_window, options)
 
     current_work_scope.row_count = current_rows and #current_rows or 0
     sync_work_scope_ui(window)
-    set_subtitle_loaded_state(#current_rows > 0, work_scope_summary_text(current_work_scope, #current_rows), window)
+    set_subtitle_loaded_state(#current_rows > 0, window)
     update_shared_status(window, work_scope_summary_text(current_work_scope, #current_rows))
 
     print(string.format("[Hooper AI 2.0] 刷新完成 (总耗时: %d ms, 距脚本启动: +%d ms)",
-        math.floor(((os.clock() - refresh_total_started_at) * 1000) + 0.5),
+        math.floor(((_subfix_clock() - refresh_total_started_at) * 1000) + 0.5),
         startup_elapsed_ms()))
 
+    if startup and type(LogMsg) == "function" then
+        -- 只记录启动后的阶段计时，便于和从外部进程开始的计时区分。
+        local done = startup_elapsed_ms()
+        pcall(LogMsg, string.format("[SubFix 启动 ms] 显示=%d 缓存预览=%s 实时首屏=%d 核对完成=%d 索引=%s",
+            SEARCH_VIEW.shown_ms or 0, tostring(startup.cache_ms or "-"), startup.preview_ms or done, done,
+            startup.related_index and "同项目核对" or (cached and "当前时间线" or "首次读取")))
+    end
     return true
 end
 
@@ -13247,7 +13790,7 @@ function run_generate_selection_subtitles_from_subfix(target_window)
     end
 
     update_shared_status(window, "选区字幕已生成，正在刷新...")
-    refresh_subtitles(window, {show_loading_placeholder = true})
+    refresh_subtitles(window)
     return true
 end
 
@@ -13597,6 +14140,12 @@ end
 local function do_search(target_window)
     local window = resolve_window(target_window)
     update_search_query_from_window(window)
+    local job = SEARCH_VIEW.startup
+    if job then
+        -- 还没拿到实时数据时立即在本地搜索。交接后由加载协程优先核对命中行。
+        if job.snapshot then SEARCH_VIEW.render_snapshot(job, window) end
+        return
+    end
     SEARCH_VIEW.render_current_view(window)
 end
 
@@ -14213,48 +14762,49 @@ local function do_replace()
 
     -- Match like the preview, then splice the user's literal text into the original.
     local needle = find_text:lower()
-    local function replace_matches(text)
+    local count, occurrence_count = 0, 0
+    local report_entries = {}
+    local function replace_row(data, index)
+        if not data or not data.text then return false end
+        local text = tostring(data.text)
         local folded = text:lower()
         local first, last = folded:find(needle, 1, true)
-        if not first then return text end
-        local parts, cursor = {}, 1
+        if not first then return false end
+        local parts, hits, cursor = {}, {}, 1
         while first do
-            parts[#parts + 1] = text:sub(cursor, first - 1)
-            parts[#parts + 1] = replace_text
-            cursor = last + 1
-            first, last = folded:find(needle, cursor, true)
+            -- 原文的字节区间不会随前面替换的长度变化。大小写已符合的匹配无需撤销。
+            if text:sub(first, last) ~= replace_text then
+                hits[#hits + 1] = {first = first, last = last, replacement = replace_text, kept = true}
+                parts[#parts + 1] = text:sub(cursor, first - 1)
+                parts[#parts + 1] = replace_text
+                cursor = last + 1
+            end
+            first, last = folded:find(needle, last + 1, true)
         end
+        if #hits == 0 then return false end
         parts[#parts + 1] = text:sub(cursor)
-        return table.concat(parts)
+        local new_text = table.concat(parts)
+        local entry = report_helpers.format_batch_change_report_line(index, text, new_text, {row_id = data.id})
+        entry.replacements = hits
+        entry.target_row = data
+        entry.status = string.format("已替换 %d 处", #hits)
+        report_entries[#report_entries + 1] = entry
+        count = count + 1
+        occurrence_count = occurrence_count + #hits
+        data.text = new_text
+        local tc_start = frames_to_timecode(data.start_frame, current_fps)
+        local tc_end = frames_to_timecode(data.end_frame, current_fps)
+        data.display_text = build_tree_display_text(index, tostring(tc_start), tostring(tc_end), new_text)
+        return true
     end
 
     local action_label = '替换"' .. find_text .. '"为"' .. replace_text .. '"'
     local mutation_snapshot = prepare_mutation_snapshot(action_label)
-    local count = 0
     local dirty_row_ids = {}
-    local report_entries = {}
     if has_current_rows then
         for i, data in ipairs(current_rows) do
-            if data and data.text then
-                local old_text = tostring(data.text or "")
-                local new_text = replace_matches(old_text)
-                if new_text ~= old_text then
-                    report_entries[#report_entries + 1] = report_helpers.format_batch_change_report_line(
-                        data.index or i,
-                        old_text,
-                        new_text,
-                        {row_id = data.id}
-                    )
-                    data.text = new_text
-                    count = count + 1
-
-                    local start_frame = data.start_frame
-                    local end_frame = data.end_frame
-                    local tc_start = frames_to_timecode(start_frame, current_fps)
-                    local tc_end = frames_to_timecode(end_frame, current_fps)
-                    data.display_text = build_tree_display_text(data.index or i, tostring(tc_start), tostring(tc_end), new_text)
-                    mark_dirty_row(dirty_row_ids, data)
-                end
+            if replace_row(data, data.index or i) then
+                mark_dirty_row(dirty_row_ids, data)
             end
         end
         if count > 0 then
@@ -14268,27 +14818,8 @@ local function do_replace()
     else
         local update_entries = {}
         for node, data in pairs(subtitle_data_map) do
-            if data and data.text then
-                local old_text = tostring(data.text or "")
-                local new_text = replace_matches(old_text)
-                if new_text ~= old_text then
-                    report_entries[#report_entries + 1] = report_helpers.format_batch_change_report_line(
-                        data.index,
-                        old_text,
-                        new_text,
-                        {row_id = data.id}
-                    )
-                    data.text = new_text
-                    count = count + 1
-
-                    local start_frame = data.start_frame
-                    local end_frame = data.end_frame
-                    local tc_start = frames_to_timecode(start_frame, current_fps)
-                    local tc_end = frames_to_timecode(end_frame, current_fps)
-                    local display_text = build_tree_display_text(data.index, tostring(tc_start), tostring(tc_end), new_text)
-                    data.display_text = display_text
-                    queue_tree_node_text_update(update_entries, node, display_text)
-                end
+            if replace_row(data, data.index) then
+                queue_tree_node_text_update(update_entries, node, data.display_text)
             end
         end
         apply_tree_node_text_updates(win, tree, update_entries)
@@ -14300,7 +14831,7 @@ local function do_replace()
 
     print("[Hooper AI 2.0] 批量替换完成，修改了 " .. count .. " 条")
     local status = win:Find("StatusLabel")
-    if status then status:Set("Text", "已替换 " .. count .. " 条") end
+    if status then status:Set("Text", string.format("已替换 %d 处，涉及 %d 条字幕", occurrence_count, count)) end
     report_helpers.show_batch_result_report(action_label, report_entries, count)
 end
 
@@ -18614,7 +19145,7 @@ local mini_content = ui:VGroup({
         ui:Button({ID = "MiniOpenFullBtn", Text = "打开完整版", Weight = 0, MinimumSize = {120, 28}}),
         ui:Label({
             ID = "MiniLoadStatusLabel",
-            Text = "⚠️ 请先刷新字幕",
+            Text = SEARCH_VIEW.preparing_label,
             Weight = 1,
             MinimumSize = {60, 20},
             Alignment = {AlignHCenter = true, AlignVCenter = true}
@@ -18971,13 +19502,10 @@ end
 -- 创建窗口
 mini_win = create_mini_window()
 active_window = mini_win
-set_mini_subtitle_area_state(mini_win, false, "正在自动加载字幕…")
-update_shared_status(mini_win, "正在自动加载字幕...")
-set_load_status_label(false, "<font color='#FA8C16'>⏳ 正在自动加载</font>", mini_win)
-mini_win:Show()
-print(string.format("[Hooper AI 2.0] [STARTUP] 极简窗口已显示: +%d ms", startup_elapsed_ms()))
-SUBFIX_WINDOW_GEOMETRY.initial_mini_geometry = mini_win.Geometry
-SUBFIX_WINDOW_GEOMETRY.startup_probe = SUBFIX_WINDOW_GEOMETRY.start_screen_probe()
+shared_status_text = "正在自动加载字幕..."
+if not SEARCH_VIEW.prime_recent(mini_win) then
+    set_mini_subtitle_area_state(mini_win, false, "正在自动加载字幕…")
+end
 
 ensure_ai_config_window = function()
     if AIConfigPopWin then
@@ -19178,9 +19706,8 @@ end
 
 startup_refresh_timer = ui:Timer({
     ID = "StartupRefreshTimer",
-    -- 这里只需要让出一帧给 Fusion 把占位符画出来，10 ms 就够了；
-    -- 之前 80 ms 是凭感觉给的余量，实测会让"正在自动加载"那段总时长多 80 ms。
-    Interval = 10,
+    -- 让带缓存的窗口先绘制并接收输入，再向可能正在唤醒的 Resolve 请求项目。
+    Interval = SEARCH_VIEW.startup and 80 or 0,
     SingleShot = true
 })
 
@@ -19212,21 +19739,51 @@ pre_delivery_final_check_timer = ui:Timer({
 -- 全局变量（避免主 chunk local 数量再次逼近 Lua 5.1 的 200 上限）
 pending_search_window = nil
 
-register_ui_timer(startup_refresh_timer, function()
-    if not mini_win then
-        return
-    end
-
-    refresh_subtitles(mini_win, {skip_backup = true, show_loading_placeholder = true})
-    -- Qt normally centers the window on the correct screen. Check once after loading,
-    -- and respect a drag, resize, or switch to the full window in the meantime.
+function SEARCH_VIEW.finish_startup()
+    SEARCH_VIEW.startup = nil
+    pcall(function() startup_refresh_timer:Stop() end)
+    local multi = mini_win:Find("MiniMultiSearchBtn")
+    if multi then multi.Enabled = true end
     local screen = SUBFIX_WINDOW_GEOMETRY.read_screen_probe(SUBFIX_WINDOW_GEOMETRY.startup_probe)
     SUBFIX_WINDOW_GEOMETRY.startup_probe = nil
     SUBFIX_WINDOW_GEOMETRY.finish_mini_placement(active_window == mini_win and mini_win,
         SUBFIX_WINDOW_GEOMETRY.initial_mini_geometry, screen)
     SUBFIX_WINDOW_GEOMETRY.initial_mini_geometry = nil
-    print("[Hooper AI 2.0] 极简版窗口已显示，并已尝试自动加载字幕。")
-end)
+end
+
+function SEARCH_VIEW.resume_startup()
+    local job = SEARCH_VIEW.startup
+    if not job then return end
+    repeat
+        local ok, result = coroutine.resume(job.worker)
+        if not ok then
+            print("[Hooper AI 2.0] 启动加载失败: " .. tostring(result))
+            if job.fail then job.fail("字幕加载失败，请刷新重试") end
+        end
+        if coroutine.status(job.worker) == "dead" then
+            SEARCH_VIEW.finish_startup()
+            if job.open_full then job.open_full() end
+            return
+        end
+        -- 个别宿主无法重启计时器时，同步完成剩余读取。
+    until restart_ui_timer(startup_refresh_timer)
+end
+
+function SEARCH_VIEW.start_loading(immediate)
+    local job = SEARCH_VIEW.startup or {}
+    SEARCH_VIEW.startup = job
+    local multi = mini_win:Find("MiniMultiSearchBtn")
+    if multi then multi.Enabled = false end
+    job.worker = coroutine.create(function()
+        return refresh_subtitles(mini_win, {startup = job})
+    end)
+    -- 有快照时先进入事件循环。无快照时保留原来的首次加载路径。
+    if (immediate and not job.snapshot) or not restart_ui_timer(startup_refresh_timer) then
+        SEARCH_VIEW.resume_startup()
+    end
+end
+
+register_ui_timer(startup_refresh_timer, SEARCH_VIEW.resume_startup)
 
 register_ui_timer(full_window_deferred_sync_timer, function()
     if not win then
@@ -19310,6 +19867,7 @@ function detect_ai_task_direction(task_type, rows, execute_request)
 end
 
 local function open_full_window()
+    if SEARCH_VIEW.resolve_source_ids then SEARCH_VIEW.resolve_source_ids() end
     local already_created = win ~= nil
     local full_window = ensure_full_window_initialized()
     if not full_window then
@@ -19423,7 +19981,6 @@ end
 function mini_win.On.MiniRefreshBtn.Clicked(ev)
     print("[Hooper AI 2.0] 极简版刷新按钮点击")
     update_shared_status(mini_win, "正在刷新...")
-    set_load_status_label(false, "<font color='#FA8C16'>⏳ 正在刷新字幕...</font>", mini_win)
     refresh_subtitles(mini_win)
 end
 
@@ -19433,30 +19990,41 @@ function mini_win.On.MiniGenerateSelectionSubtitlesBtn.Clicked(ev)
 end
 
 function mini_win.On.MiniMultiSearchBtn.Clicked(ev)
+    if SEARCH_VIEW.startup then return end
     SUBFIX_TIMELINE_SEARCH.open(mini_win)
 end
 
 function mini_win.On.MiniSearchBox.TextChanged(ev)
     if suppress_search_change_events then return end
+    if SEARCH_VIEW.startup then return do_search(mini_win) end
     -- 通过防抖：连续按键/退格时只在停顿后做一次重渲染，避免中间态多次重建树
     schedule_debounced_search(mini_win)
 end
 
 function mini_win.On.MiniOpenFullBtn.Clicked(ev)
+    if SEARCH_VIEW.startup then
+        SEARCH_VIEW.startup.open_full = open_full_window
+        return
+    end
     open_full_window()
 end
 
 function mini_win.On.MiniSubtitleTree.ItemClicked(ev)
+    if SEARCH_VIEW.startup and SEARCH_VIEW.startup.cache_preview then return end
     local row = handle_preview_tree_item_clicked(mini_win, ev)
+    if SEARCH_VIEW.startup then return end
     if is_preview_tree_edit_column_event(ev) then
         open_preview_edit_dialog(mini_win, ev, row)
     end
 end
 
 function mini_win.On.MiniSubtitleTree.ItemDoubleClicked(ev)
+    if SEARCH_VIEW.startup and SEARCH_VIEW.startup.cache_preview then return end
     print("[Hooper AI 2.0] 极简版字幕列表双击")
     update_shared_status(mini_win, "检测到双击，正在跳转...")
     local row = handle_preview_tree_item_clicked(mini_win, ev)
+    local job = SEARCH_VIEW.startup
+    if job and (not row or not job.is_current or not job.is_current()) then return end
     go_to_subtitle(mini_win, row)
 end
 
@@ -19521,7 +20089,6 @@ end
 function win.On.RefreshBtn.Clicked(ev)
     print("[Hooper AI 2.0] 刷新按钮点击")
     update_shared_status(win, "正在刷新...")
-    set_load_status_label(false, "<font color='#FA8C16'>⏳ 正在刷新字幕...</font>", win)
     refresh_subtitles(win)
 end
 
@@ -23321,6 +23888,10 @@ end
 -- 注意：故意不加 local，避免占用 main chunk 的 200 local 名额
 function force_quit_subfix()
     pcall(function() print("[Hooper AI 2.0] 强制退出 SubFix") end)
+    if SEARCH_VIEW and SEARCH_VIEW.startup then
+        SEARCH_VIEW.startup = nil
+        pcall(function() startup_refresh_timer:Stop() end)
+    end
 
     -- 通知正在跑的 AI 流程取消（B 方案：execute_ai_request 嵌套 RunLoop 的 poll timer 会读这个）
     AI_CANCEL_REQUESTED = true
@@ -23525,7 +24096,7 @@ ensure_full_window_initialized = function()
     end
     sync_track_control(win)
     sync_search_control(win)
-    set_subtitle_loaded_state(is_subtitle_loaded, shared_status_text, win)
+    set_subtitle_loaded_state(is_subtitle_loaded, win)
     update_target_track_hint()
     update_shared_status(win, shared_status_text)
     return win
@@ -23541,9 +24112,17 @@ update_undo_redo_button_states()
 print("[Hooper AI 2.0] 备份历史改为按需加载，启动阶段跳过隐藏主窗下拉初始化")
 print(string.format("[Hooper AI 2.0] [STARTUP] 备份系统初始化完成: +%d ms", startup_elapsed_ms()))
 
+-- 先绑定好搜索、关闭和刷新事件，显示带字幕的窗口后即可进入事件循环。
+mini_win:Show()
+SEARCH_VIEW.shown_ms = startup_elapsed_ms()
+if SEARCH_VIEW.startup then SEARCH_VIEW.startup.cache_ms = SEARCH_VIEW.shown_ms end
+print(string.format("[Hooper AI 2.0] [STARTUP] 极简窗口已显示: +%d ms", SEARCH_VIEW.shown_ms))
+SUBFIX_WINDOW_GEOMETRY.initial_mini_geometry = mini_win.Geometry
+SUBFIX_WINDOW_GEOMETRY.startup_probe = SUBFIX_WINDOW_GEOMETRY.start_screen_probe()
+
 -- ========== 启动 ==========
 
-restart_ui_timer(startup_refresh_timer)
+SEARCH_VIEW.start_loading(true)
 print(string.format("[Hooper AI 2.0] 极简版窗口已显示，自动加载字幕已排队 (距脚本启动: +%d ms)。", startup_elapsed_ms()))
 
 -- 必须进入事件循环

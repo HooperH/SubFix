@@ -38,7 +38,7 @@ end
 -- 模块可独立加载；复用全局命名空间也避免主脚本的 local 槽位上限。
 SUBFIX_WINDOW_GEOMETRY = SUBFIX_WINDOW_GEOMETRY or {}
 
-function SUBFIX_WINDOW_GEOMETRY.resolve_screen_bounds()
+local function start_screen_probe()
     if not (io and io.popen) then return nil end
 
     -- JXA 的返回值写入 stdout；console.log 写入 stderr，会被下面的重定向丢弃。
@@ -84,7 +84,10 @@ function SUBFIX_WINDOW_GEOMETRY.resolve_screen_bounds()
     return [visible.x, visible.y, visible.width, visible.height].join(",");
 })();]]
     local escaped = jxa:gsub("'", "'\\\"'\\\"'")
-    local pipe = io.popen("/usr/bin/osascript -l JavaScript -e '" .. escaped .. "' 2>/dev/null", "r")
+    return io.popen("/usr/bin/osascript -l JavaScript -e '" .. escaped .. "' 2>/dev/null", "r")
+end
+
+local function read_screen_probe(pipe)
     if not pipe then return nil end
     local output = pipe:read("*a") or ""
     pipe:close()
@@ -94,14 +97,17 @@ function SUBFIX_WINDOW_GEOMETRY.resolve_screen_bounds()
     return {x = x, y = y, width = width, height = height}
 end
 
-function SUBFIX_WINDOW_GEOMETRY.centered_geometry(fallback_geometry)
+function SUBFIX_WINDOW_GEOMETRY.resolve_screen_bounds()
+    return read_screen_probe(start_screen_probe())
+end
+
+local function center_in_bounds(fallback_geometry, screen)
     local fallback_x = tonumber(fallback_geometry and fallback_geometry[1])
     local fallback_y = tonumber(fallback_geometry and fallback_geometry[2])
     local width = tonumber(fallback_geometry and fallback_geometry[3])
     local height = tonumber(fallback_geometry and fallback_geometry[4])
     if not fallback_x or not fallback_y or not width or not height then return fallback_geometry end
 
-    local screen = SUBFIX_WINDOW_GEOMETRY.resolve_screen_bounds()
     if not screen then return fallback_geometry end
 
     local x = screen.x
@@ -109,6 +115,78 @@ function SUBFIX_WINDOW_GEOMETRY.centered_geometry(fallback_geometry)
     if width <= screen.width then x = math.floor(screen.x + (screen.width - width) / 2) end
     if height <= screen.height then y = math.floor(screen.y + (screen.height - height) / 2) end
     return {x, y, width, height}
+end
+
+function SUBFIX_WINDOW_GEOMETRY.centered_geometry(fallback_geometry)
+    return center_in_bounds(fallback_geometry, SUBFIX_WINDOW_GEOMETRY.resolve_screen_bounds())
+end
+
+-- 保留 Qt 的首帧位置，仅在窗口超出 Resolve 所在屏幕时纠偏。
+function SUBFIX_WINDOW_GEOMETRY.for_dialog()
+    local screen, timer, pipe
+    local placement = {}
+    function placement.centered_geometry(geometry)
+        return center_in_bounds(geometry, screen)
+    end
+    function placement.resize(window)
+        local ok, result = pcall(function() return window:Resize({440, 348}) end)
+        if ok and result ~= false then return true end
+        screen = SUBFIX_WINDOW_GEOMETRY.resolve_screen_bounds()
+        return false
+    end
+    function placement.stop()
+        if timer then
+            ui_timer_handlers[tostring(timer.ID)] = nil
+            pcall(function() timer:Stop() end)
+            timer = nil
+        end
+        if pipe then pipe:close(); pipe = nil end
+    end
+    function placement.start(window, children, scan)
+        if screen or not window.Geometry then return end
+        local initial = window.Geometry
+        local ok, started = pcall(function()
+            local id = "GeneratePlacement_" .. tostring(math.random(100000, 999999))
+            timer = ui:Timer({ID = id, Interval = 180, SingleShot = true})
+            if not timer then return false end
+            ui_timer_handlers[id] = function()
+                if not timer then return end
+                if not pipe then
+                    -- 快速确认或取消时，不必启动定位进程，更不用关窗时等待它退出。
+                    local launched, scheduled = pcall(function()
+                        if scan and scan.request then return timer:Start() end
+                        pipe = start_screen_probe()
+                        if not pipe then return false end
+                        return timer:Start()
+                    end)
+                    if not launched or scheduled == false then placement.stop() end
+                    return
+                end
+                local pending = pipe
+                pipe = nil
+                placement.stop()
+                screen = read_screen_probe(pending)
+                if not screen then return end
+                for _, child in pairs(children()) do
+                    if not child.Visible then child.Geometry = center_in_bounds(child.Geometry, screen) end
+                end
+                local current = window.Geometry
+                for i = 1, 4 do
+                    if current[i] ~= initial[i] then return end -- 保留用户的拖动或缩放
+                end
+                if current[1] >= screen.x and current[2] >= screen.y
+                    and current[1] + current[3] <= screen.x + screen.width
+                    and current[2] + current[4] <= screen.y + screen.height then return end
+                local target = center_in_bounds(current, screen)
+                if math.abs(current[1] - target[1]) > 1 or math.abs(current[2] - target[2]) > 1 then
+                    window.Geometry = target
+                end
+            end
+            return timer:Start()
+        end)
+        if not ok or started == false then placement.stop() end
+    end
+    return placement
 end
 
 local function read_text_file(path)
@@ -321,12 +399,12 @@ local function decode_json_text(json_text)
 end
 
 local function file_exists(path)
-    local file = io.open(tostring(path or ""), "rb")
+    local file, _, err = io.open(tostring(path or ""), "rb")
     if file then
         file:close()
         return true
     end
-    return false
+    return false, err
 end
 
 local function register_ui_timer(timer, handler)
@@ -556,12 +634,21 @@ local function save_doubao_backend_preference(backend)
     return write_generate_preferences(data)
 end
 
+local function resolve_object_id(object)
+    local ok, id = pcall(function() return object:GetUniqueId() end)
+    if ok and type(id) == "string" and trim_text(id) ~= "" then return id end
+end
+
+local function object_file_key(object)
+    local id = resolve_object_id(object)
+    if not id then return nil end
+    -- 按字节编码，避免在大小写不敏感的文件系统上混用不同的 ID。
+    return (id:gsub(".", function(byte) return string.format("%02x", byte:byte()) end))
+end
+
 local function project_reference_path(project)
-    local ok, id = pcall(function() return project:GetUniqueId() end)
-    if not ok or type(id) ~= "string" or trim_text(id) == "" then return nil end
-    -- 按字节编码，让不同项目 ID 在大小写不敏感的文件系统上也各有一份。
-    local key = id:gsub(".", function(byte) return string.format("%02x", byte:byte()) end)
-    return resolve_asr_paths().reference_base .. "." .. key .. ".json"
+    local key = object_file_key(project)
+    if key then return resolve_asr_paths().reference_base .. "." .. key .. ".json" end
 end
 
 local function read_generate_reference(path)
@@ -573,19 +660,23 @@ local function read_generate_reference(path)
     end
 end
 
-local function write_generate_reference(path, text, enabled)
+local function write_private_text(path, content)
     local pipe = io.popen("/usr/bin/mktemp " .. shell_quote(path .. ".XXXXXX") .. " 2>/dev/null", "r")
     if not pipe then return false end
     local temp = pipe:read("*l")
     pipe:close()
     if not temp or temp == "" then return false end
+    if write_text_file(temp, content) and os.rename(temp, path) then return true end
+    os.remove(temp)
+    return false
+end
+
+local function write_generate_reference(path, text, enabled)
     local escaped = json_escape(text):gsub("[%z\1-\31]", function(c)
         return string.format("\\u%04x", string.byte(c))
     end)
     local content = string.format('{"enabled":%s,"text":"%s"}\n', tostring(enabled), escaped)
-    if write_text_file(temp, content) and os.rename(temp, path) then return true end
-    os.remove(temp)
-    return false
+    return write_private_text(path, content)
 end
 
 local function load_generate_hotword_entries()
@@ -697,6 +788,25 @@ local function get_resolve()
         return bmd.scriptapp("Resolve")
     end
     return nil
+end
+
+local function generation_target_reader(pm, project, timeline)
+    local project_id = resolve_object_id(project)
+    local timeline_id = resolve_object_id(timeline)
+    local function matches(active, original, id)
+        if id then return active and resolve_object_id(active) == id end
+        return active == original
+    end
+    return function()
+        local ok, active_project, active_timeline = pcall(function()
+            local p = pm:GetCurrentProject()
+            return p, p and p:GetCurrentTimeline()
+        end)
+        if ok and matches(active_project, project, project_id) and matches(active_timeline, timeline, timeline_id) then
+            return active_project, active_timeline
+        end
+        return nil, nil, "无法确认当前时间线是生成开始时的时间线，已停止写回"
+    end
 end
 
 local function get_mark_value(mark, kind)
@@ -1082,11 +1192,16 @@ local function read_generation_scope(timeline, fps)
     return build_timeline_item_scope("full_timeline", "整条时间线", first, last, first, last)
 end
 
-local function get_audio_item_source_offset_frames(item, timeline_fps)
-    local ok_source_start, source_start_frames = pcall(function() return item:GetSourceStartFrame() end)
+local function get_audio_item_source_offset_frames(item, timeline_fps, media, readers)
+    local ok_source_start, source_start_frames = pcall(function()
+        return (readers.source_start or item.GetSourceStartFrame)(item)
+    end)
     local offset = ok_source_start and tonumber(source_start_frames) or nil
-    local ok_source_fps, source_fps = pcall(function() return item:GetMediaPoolItem():GetClipProperty("FPS") end)
-    source_fps = ok_source_fps and tonumber(source_fps) or nil
+    if media.fps == nil then
+        local ok, value = pcall(function() return media.item:GetClipProperty("FPS") end)
+        if ok then media.fps = tonumber(value) or false end
+    end
+    local source_fps = media.fps
     -- Source start uses media frames; GetLeftOffset uses timeline frames.
     if offset and offset >= 0 and source_fps and source_fps > 0 then return offset, source_fps end
     local ok_left_offset, left_offset_frames = pcall(function() return item:GetLeftOffset(false) end)
@@ -1098,20 +1213,49 @@ local function get_audio_item_source_offset_frames(item, timeline_fps)
     return offset, timeline_fps
 end
 
-local function get_audio_item_file_path(item)
-    local ok_media, media_item = pcall(function() return item:GetMediaPoolItem() end)
+local function audio_media_path(media, readers)
+    -- 媒体池和时间线使用不同的代理。用两个不同路径核对接收对象后才复用方法。
+    if readers.path_reader then
+        local ok, path = pcall(readers.path_reader, media, "File Path")
+        if ok and path and path ~= "" then return path end
+        readers.path_reader = nil
+    end
+    local read = media.GetClipProperty
+    local path = read(media, "File Path")
+    if readers.media and not readers.path_tested and path and path ~= "" then
+        if not readers.first_path then
+            readers.first_path, readers.first_reader = path, read
+        elseif path ~= readers.first_path then
+            readers.path_tested = true
+            local ok, other = pcall(readers.first_reader, media, "File Path")
+            if ok and other == path then readers.path_reader = readers.first_reader end
+            readers.first_reader = nil
+        end
+    end
+    return path
+end
+
+local function read_media_pool_item(item)
+    return item:GetMediaPoolItem()
+end
+
+local function get_audio_item_media(item, media_cache, readers)
+    local ok_media, media_item = pcall(readers.media or read_media_pool_item, item)
     if not ok_media or not media_item then return nil end
-    local ok_path, raw_path = pcall(function() return media_item:GetClipProperty("File Path") end)
+    -- 同一素材可以被剪成很多段。只复用媒体池属性，片段时间和声道仍逐段读取。
+    if media_cache[media_item] ~= nil then return media_cache[media_item] end
+    local ok_path, raw_path = pcall(audio_media_path, media_item, readers)
     if ok_path and raw_path and tostring(raw_path) ~= "" then
-        local file_path = tostring(raw_path)
-        if file_exists(file_path) then return file_path end
+        local path = tostring(raw_path)
+        media_cache[media_item] = {item = media_item, path = path}
+        return media_cache[media_item]
     end
     return nil
 end
 
-local function parse_source_audio_channel_mapping(item, media_item, fps, source_offset_frames, fallback_path)
+local function parse_source_audio_channel_mapping(item, media, fps, source_offset_frames, readable, readers)
     local result = {
-        file_path = fallback_path,
+        file_path = media.path,
         audio_mapping_source = "media_pool_file",
         audio_mapping_fallback_reason = "",
         linked_offset_samples = nil,
@@ -1123,13 +1267,21 @@ local function parse_source_audio_channel_mapping(item, media_item, fps, source_
         return result
     end
 
-    local ok_mapping, raw_mapping = pcall(function() return item:GetSourceAudioChannelMapping() end)
+    local ok_mapping, raw_mapping = pcall(function()
+        return (readers.mapping or item.GetSourceAudioChannelMapping)(item)
+    end)
     if not ok_mapping or not raw_mapping or tostring(raw_mapping) == "" then
         result.audio_mapping_fallback_reason = ok_mapping and "mapping_empty" or "mapping_api_unavailable"
         return result
     end
 
-    local mapping = decode_json_text(tostring(raw_mapping))
+    -- 同一素材的切片常使用相同的声道描述。仍逐段读取并比较原文，避免复用不同的映射。
+    raw_mapping = tostring(raw_mapping)
+    if media.mapping_text ~= raw_mapping then
+        media.mapping_text = raw_mapping
+        media.mapping = decode_json_text(raw_mapping)
+    end
+    local mapping = media.mapping
     if type(mapping) ~= "table" then
         result.audio_mapping_fallback_reason = "mapping_json_error"
         return result
@@ -1189,16 +1341,16 @@ local function parse_source_audio_channel_mapping(item, media_item, fps, source_
     end
 
     local linked_path = tostring(linked_info.path)
-    if not file_exists(linked_path) then
+    if not readable(linked_path) then
         result.audio_mapping_fallback_reason = "linked_audio_not_found"
         return result
     end
 
-    local sample_rate = 48000
-    if media_item then
-        local ok_sample_rate, raw_sample_rate = pcall(function() return media_item:GetClipProperty("Sample Rate") end)
-        sample_rate = tonumber(ok_sample_rate and raw_sample_rate) or sample_rate
+    if media.sample_rate == nil then
+        local ok, rate = pcall(function() return media.item:GetClipProperty("Sample Rate") end)
+        if ok then media.sample_rate = tonumber(rate) or false end
     end
+    local sample_rate = media.sample_rate or 48000
     local linked_offset_samples = tonumber(linked_info.offset) or 0
     local effective_fps = math.max(1, tonumber(fps) or 30)
     local source_frames = math.max(0, tonumber(source_offset_frames) or 0)
@@ -1265,6 +1417,113 @@ local function compare_audio_source_priority(a, b)
     return (tonumber(a.item_index) or 0) < (tonumber(b.item_index) or 0)
 end
 
+-- Resolve 的每次方法查找都可能跨进程。先用两个片段验证方法确实使用传入的对象。
+local function audio_clip_readers(first, second)
+    local ok, readers = pcall(function()
+        local id = first.GetUniqueId
+        local second_id = second:GetUniqueId()
+        if not second_id or second_id == "" or id(second) ~= second_id or id(first) == second_id then return end
+        return {
+            media = first.GetMediaPoolItem, start = first.GetStart, finish = first.GetEnd,
+            source_start = first.GetSourceStartFrame, mapping = first.GetSourceAudioChannelMapping
+        }
+    end)
+    return ok and readers or {}
+end
+
+-- 只缓存本机文件可读性。轨道、媒体池路径、时间和声道都取自本次 Resolve 扫描。
+local function open_audio_check_cache(project, timeline, control)
+    if not project or not (bmd and bmd.readdir) then return end
+    local home = os.getenv("HOME")
+    local project_key, timeline_key = object_file_key(project), object_file_key(timeline)
+    if not home or home == "" or not project_key or not timeline_key then return end
+    if #project_key + #timeline_key > 200 then return end
+    local root = home .. "/Library/Caches/SubFix/AudioChecks"
+    local name = root .. "/" .. project_key .. "-" .. timeline_key .. ".v1"
+    local limit = 4 * 1024 * 1024
+    local previous, current, directories, volumes = {}, {}, {}, {}
+    if control and control.force_refresh then
+        os.remove(name)
+    else
+        local file = io.open(name, "rb")
+        if file then
+            local data = file:read(limit + 1)
+            file:close()
+            -- 兼容旧缓存头。时间戳仅记录写入时间，复用由当前路径、目录和卷状态决定。
+            if data and #data <= limit and data:match("^SubFixAudio %d+\n") and data:sub(-1) == "\n" then
+                for tag, path in data:gmatch("\n([^\t\n]+)\t(/[^\n]+)") do previous[path] = tag end
+            end
+        end
+    end
+
+    local function directory_stamp(path)
+        local dir = path:match("^(/.+)/[^/]+$")
+        if not dir or dir:find("[%*%?%[%]]") then return end
+        if directories[dir] == nil then
+            local ok, rows = pcall(bmd.readdir, dir)
+            local row = ok and type(rows) == "table" and #rows == 1 and rows[1]
+            directories[dir] = row and row.IsDir and (tonumber(row.WriteTime) or 0) > 0
+                and (tostring(row.CreateTime) .. ":" .. tostring(row.WriteTime)) or false
+        end
+        return directories[dir]
+    end
+
+    local function volume_denied(path)
+        local volume = path:match("^(/Volumes/[^/]+)/")
+        if not volume then return false end
+        if volumes[volume] == nil then
+            local _, err = file_exists(volume)
+            volumes[volume] = err == 1 -- macOS EPERM
+        end
+        return volumes[volume]
+    end
+
+    local cache = {hits = 0}
+    function cache.check(path)
+        if path:sub(1, 1) ~= "/" or path:find("[\r\n%z]") then return file_exists(path) end
+        local tag = previous[path]
+        -- 只有上次逐文件确认过拒绝读取、且本次卷仍拒绝访问的路径才复用失败结果。
+        -- 文件不存在、未挂载、普通读取错误都在下次打开时重试。
+        if tag and ((tag == "denied" and volume_denied(path))
+            or (tag ~= "denied" and tag == directory_stamp(path))) then
+            current[path] = tag
+            cache.hits = cache.hits + 1
+            return tag ~= "denied"
+        end
+        local ok, err = file_exists(path)
+        if ok then
+            current[path] = directory_stamp(path) or nil
+        elseif err == 1 and volume_denied(path) then
+            current[path] = "denied"
+        end
+        return ok
+    end
+    function cache.save(partial_checks)
+        local lines, changed = {}, false
+        for path, tag in pairs(previous) do
+            -- 选区和优先选轨只覆盖本次检查过的路径。完整扫描才清掉已移除的素材。
+            if partial_checks and partial_checks[path] == nil then
+                lines[#lines + 1] = tag .. "\t" .. path
+            elseif not current[path] then
+                changed = true
+            end
+        end
+        for path, tag in pairs(current) do
+            if previous[path] ~= tag then changed = true end
+            lines[#lines + 1] = tag .. "\t" .. path
+        end
+        if not changed then return end
+        if #lines == 0 then os.remove(name); return end
+        local data = "SubFixAudio " .. os.time() .. "\n" .. table.concat(lines, "\n") .. "\n"
+        if #data > limit then return end
+        if not bmd.direxists or not bmd.direxists(root) then
+            os.execute("/bin/mkdir -p -m 700 " .. shell_quote(root) .. " 2>/dev/null")
+        end
+        write_private_text(name, data)
+    end
+    return cache
+end
+
 local function collect_audio_sources_for_scope(timeline, scope, fps)
     if type(scope) ~= "table" or scope.mode ~= WORK_SCOPE_MODE_SELECTION then
         return nil, "无效的字幕生成范围"
@@ -1280,83 +1539,197 @@ local function collect_audio_sources_for_scope(timeline, scope, fps)
         return nil, "时间线没有音频轨"
     end
 
+    -- 先列出时间线的音轨，首屏不等片段枚举和素材 I/O。核对后仅保留范围内可用的轨道。
+    local track_names = {}
+    if scope.on_track_names then
+        local options = {}
+        for index = 1, track_count do
+            if scope.on_progress then scope.on_progress(index, track_count) end
+            track_names[index] = get_audio_track_display_name(timeline, index)
+            options[index] = {track_index = index, display_label = track_names[index]}
+        end
+        scope.on_track_names(options)
+    end
+
+    local opened, cache = pcall(open_audio_check_cache, scope.project, timeline, scope.control)
+    if not opened then cache = nil end
+    local paths, media_cache = {}, {}
+    local readers = {}
+    local function readable(path)
+        if paths[path] == nil then
+            if cache then
+                local ok, result = pcall(cache.check, path)
+                if ok then paths[path] = result else cache = nil end
+            end
+            if paths[path] == nil then paths[path] = file_exists(path) end
+        end
+        return paths[path]
+    end
+    local full_timeline = scope.source == "full_timeline"
+    local function save_checks(partial)
+        if not cache then return end
+        if scope.control then scope.control.cache_hits = cache.hits end
+        pcall(cache.save, partial and paths or nil)
+    end
+    -- 选区靠后时，先读结束帧就能排除前面的片段。无需假设轨道中的片段有序。
+    local end_first = not full_timeline and scope.timeline_start_frame and scope.timeline_end_frame
+        and scope_start - scope.timeline_start_frame > scope.timeline_end_frame - scope_end
+    local function clip_start(item) return (readers.start or item.GetStart)(item) end
+    local function clip_end(item) return (readers.finish or item.GetEnd)(item) end
+    local function read_clip(item, media)
+        -- 整轨先过滤离线素材，选区则先过滤范围外的片段。
+        if full_timeline and not (media and readable(media.path)) then return end
+        local ok, frame = pcall(end_first and clip_end or clip_start, item)
+        frame = ok and tonumber(frame)
+        if not frame or (end_first and frame <= scope_start) or (not end_first and frame >= scope_end) then return end
+        local other_ok, other = pcall(end_first and clip_start or clip_end, item)
+        other = other_ok and tonumber(other)
+        if not other then return end
+        local first, last = frame, other
+        if end_first then first, last = other, frame end
+        if last <= first or last <= scope_start or first >= scope_end then return end
+        if not full_timeline then
+            media = get_audio_item_media(item, media_cache, readers)
+            if not media or not readable(media.path) then return end
+        end
+        return first, last, media
+    end
+
     local audio_sources = {}
     local effective_fps = math.max(1, tonumber(fps) or 30)
-    for track_index = 1, track_count do
-        local track_display_name = get_audio_track_display_name(timeline, track_index)
-        local ok_items, items = pcall(function() return timeline:GetItemListInTrack("audio", track_index) end)
-        items = ok_items and items or {}
-        for item_index, item in ipairs(items or {}) do
-            local ok_start, item_start = pcall(function() return item:GetStart() end)
-            local ok_end, item_end = pcall(function() return item:GetEnd() end)
-            item_start = ok_start and tonumber(item_start) or nil
-            item_end = ok_end and tonumber(item_end) or nil
-            if item_start and item_end and item_end > item_start then
+    local remaining, deferred = {}, {}
+    local checked_readers = false
+    local function wanted(track_index)
+        local request = scope.control and scope.control.request
+        if not request then return true end
+        if request.tracks then return request.tracks[track_index] == true end
+        if request.first and audio_sources[1] then return track_index == audio_sources[1].track_index end
+        return true
+    end
+    local function defer_if_unselected(track, first, resume_all)
+        if scope.on_progress then scope.on_progress(track.index, track_count) end
+        if resume_all or wanted(track.index) then return false end
+        track.first = first
+        deferred[#deferred + 1] = track
+        return true
+    end
+    local function scan_track(track, discover, resume_all)
+        local track_index = track.index
+        if not track.items then
+            if defer_if_unselected(track, 1, resume_all) then return end
+            local ok, items = pcall(function() return timeline:GetItemListInTrack("audio", track_index) end)
+            if not ok or not items or #items == 0 then return end
+            if not checked_readers and type(items[1]) == "userdata" and items[2] then
+                readers = audio_clip_readers(items[1], items[2])
+                checked_readers = true
+            end
+            track.items = items
+            track.name = track_names[track_index] or get_audio_track_display_name(timeline, track_index)
+        end
+        local items = track.items
+        for item_index = track.first, #items do
+            -- 预览先读每轨首段。其余整轨片段按批获取媒体池属性，减少跨进程查询和磁盘访问的交替。
+            if full_timeline and item_index > (track.fetched or 0) then
+                track.batch = {}
+                local batch_size = discover and item_index == 1 and 1 or 64
+                for index = item_index, math.min(item_index + batch_size - 1, #items) do
+                    -- 中途改选时从首个尚未核对的片段恢复，复用已取出的媒体池对象。
+                    if defer_if_unselected(track, item_index, resume_all) then return end
+                    track.batch[index] = get_audio_item_media(items[index], media_cache, readers)
+                    track.fetched = index
+                end
+            end
+            if defer_if_unselected(track, item_index, resume_all) then return end
+            local item = items[item_index]
+            local item_start, item_end, media = read_clip(item, track.batch and track.batch[item_index])
+            if media then
                 local overlap_start = math.max(scope_start, item_start)
                 local overlap_end = math.min(scope_end, item_end)
                 local overlap_frames = overlap_end - overlap_start
+                local source_offset_frames, source_offset_fps = get_audio_item_source_offset_frames(item, effective_fps, media, readers)
+                local mapped_audio = parse_source_audio_channel_mapping(item, media, source_offset_fps, source_offset_frames, readable, readers)
+                local file_path = mapped_audio.file_path
+                local item_source_start_seconds = tonumber(mapped_audio.source_start_seconds) or (source_offset_frames / source_offset_fps)
+                -- A linked recorder can start after the camera clip. Keep its first
+                -- available sample at the corresponding timeline frame.
+                if item_source_start_seconds < 0 then
+                    local first_audio_frame = item_start + math.ceil(-item_source_start_seconds * effective_fps - 1e-8)
+                    overlap_start = math.max(overlap_start, first_audio_frame)
+                    overlap_frames = overlap_end - overlap_start
+                end
                 if overlap_frames > 0 then
-                    local file_path = get_audio_item_file_path(item)
-                    if file_path then
-                        local source_offset_frames, source_offset_fps = get_audio_item_source_offset_frames(item, effective_fps)
-                        local ok_media, media_item = pcall(function() return item:GetMediaPoolItem() end)
-                        media_item = ok_media and media_item or nil
-                        local mapped_audio = parse_source_audio_channel_mapping(item, media_item, source_offset_fps, source_offset_frames, file_path)
-                        file_path = mapped_audio.file_path or file_path
-                        local item_source_start_seconds = tonumber(mapped_audio.source_start_seconds) or (source_offset_frames / source_offset_fps)
-                        -- A linked recorder can start after the camera clip. Keep its first
-                        -- available sample at the corresponding timeline frame.
-                        if item_source_start_seconds < 0 then
-                            local first_audio_frame = item_start + math.ceil(-item_source_start_seconds * effective_fps - 1e-8)
-                            overlap_start = math.max(overlap_start, first_audio_frame)
-                            overlap_frames = overlap_end - overlap_start
-                        end
-                        if overlap_frames > 0 then
-                            local source_start_seconds = math.max(0, item_source_start_seconds + ((overlap_start - item_start) / effective_fps))
-                            local source_end_seconds = source_start_seconds + (overlap_frames / effective_fps)
-                            local candidate = {
-                                file_path = file_path,
-                                file_name = basename(file_path),
-                                track_index = track_index,
-                                track_name = track_display_name,
-                                item_index = item_index,
-                                item_start_frame = item_start,
-                                item_end_frame = item_end,
-                                start_frame = overlap_start,
-                                end_frame = overlap_end,
-                                source_offset_frames = source_offset_frames,
-                                source_start_seconds = source_start_seconds,
-                                source_end_seconds = source_end_seconds,
-                                overlap_frames = overlap_frames
-                            }
-                            candidate.audio_mapping_source = mapped_audio.audio_mapping_source or "media_pool_file"
-                            candidate.audio_mapping_fallback_reason = mapped_audio.audio_mapping_fallback_reason or ""
-                            candidate.linked_offset_samples = mapped_audio.linked_offset_samples
-                            candidate.audio_channel_index = mapped_audio.audio_channel_index
-                            candidate.audio_mapping_muted = mapped_audio.audio_mapping_muted == true
-                            candidate.is_selected = timeline_item_is_selected(item)
-                            audio_sources[#audio_sources + 1] = candidate
-                        end
+                    local source_start_seconds = math.max(0, item_source_start_seconds + ((overlap_start - item_start) / effective_fps))
+                    local source_end_seconds = source_start_seconds + (overlap_frames / effective_fps)
+                    local candidate = {
+                        file_path = file_path,
+                        file_name = basename(file_path),
+                        track_index = track_index,
+                        track_name = track.name,
+                        item_index = item_index,
+                        item_start_frame = item_start,
+                        item_end_frame = item_end,
+                        start_frame = overlap_start,
+                        end_frame = overlap_end,
+                        source_offset_frames = source_offset_frames,
+                        source_start_seconds = source_start_seconds,
+                        source_end_seconds = source_end_seconds,
+                        overlap_frames = overlap_frames
+                    }
+                    candidate.audio_mapping_source = mapped_audio.audio_mapping_source or "media_pool_file"
+                    candidate.audio_mapping_fallback_reason = mapped_audio.audio_mapping_fallback_reason or ""
+                    candidate.linked_offset_samples = mapped_audio.linked_offset_samples
+                    candidate.audio_channel_index = mapped_audio.audio_channel_index
+                    candidate.audio_mapping_muted = mapped_audio.audio_mapping_muted == true
+                    -- 按轨道展示时，轨内按时间排序，无需对每个片段查询五次选中状态。
+                    if not scope.group_by_track then candidate.is_selected = timeline_item_is_selected(item) end
+                    audio_sources[#audio_sources + 1] = candidate
+                    if discover and not candidate.audio_mapping_muted and item_index < #items then
+                        track.first = item_index + 1
+                        remaining[#remaining + 1] = track
+                        return
                     end
                 end
             end
         end
     end
 
-    table.sort(audio_sources, function(a, b)
-        local a_track = tonumber(a.track_index) or 0
-        local b_track = tonumber(b.track_index) or 0
-        if a_track ~= b_track then return a_track < b_track end
-        return compare_audio_source_priority(a, b)
-    end)
+    -- 每轨找到首个可用的非静音片段即可确定轨道名称和状态。纯静音轨需读完整轨。
+    for track_index = 1, track_count do
+        scan_track({index = track_index, first = 1}, scope.on_tracks)
+    end
+    if #remaining > 0 and #deferred == 0 then
+        scope.on_tracks(audio_sources)
+    end
+    for _, track in ipairs(remaining) do scan_track(track, false) end
+    if #deferred > 0 then
+        -- 点生成后只交付已经完整读完的所选轨。请求未通过时，从断点补齐其他轨道。
+        local selected = {}
+        for _, source in ipairs(audio_sources) do
+            if wanted(source.track_index) then selected[#selected + 1] = source end
+        end
+        -- 确认后协程可能直接停止，先保存选中轨道已核对的结果。
+        save_checks(true)
+        scope.on_selected(selected)
+        for _, track in ipairs(deferred) do scan_track(track, false, true) end
+    end
 
+    if not scope.group_by_track then
+        table.sort(audio_sources, function(a, b)
+            local a_track = tonumber(a.track_index) or 0
+            local b_track = tonumber(b.track_index) or 0
+            if a_track ~= b_track then return a_track < b_track end
+            return compare_audio_source_priority(a, b)
+        end)
+    end
+
+    save_checks(not full_timeline)
     if #audio_sources == 0 then
         return nil, "生成范围内没有可读取的本地音频片段"
     end
     return audio_sources
 end
 
-local function build_audio_track_options_for_dialog(audio_sources)
+local function build_audio_track_options_for_dialog(audio_sources, preview)
     if type(audio_sources) ~= "table" then
         return audio_sources
     end
@@ -1395,8 +1768,12 @@ local function build_audio_track_options_for_dialog(audio_sources)
         if #usable_sources == 0 and source.audio_mapping_muted == true then
             label = label .. "（静音）"
         end
+        if preview then
+            source = {track_index = source.track_index}
+        else
+            source.track_sources = sources
+        end
         source.display_label = label
-        source.track_sources = sources
         track_options[#track_options + 1] = source
     end
 
@@ -1997,11 +2374,71 @@ local function merge_generated_rows_for_live_writeback(rows, scope)
     return merged_rows
 end
 
+-- Resolve 对象留在 UI 线程，每批最多运行约一帧，再把控制权交回事件循环。
+local function start_audio_scan(load, progress, complete, show_tracks, control)
+    local now = (bmd and bmd.gettime) or os.clock
+    local timer_id = "GenerateAudioScan_" .. tostring(os.time()) .. "_" .. tostring(math.random(100000, 999999))
+    local timer, job
+    local deadline, last_track
+    local function checkpoint(track, count)
+        if timer and now() >= deadline then coroutine.yield(track, count) end
+    end
+    local function publish_tracks(options, pending)
+        if timer then coroutine.yield("tracks", options, pending) end
+    end
+    control.publish_selected = function(options)
+        coroutine.yield("selected", options)
+    end
+    local function stop()
+        job = nil
+        ui_timer_handlers[timer_id] = nil
+        if timer then pcall(function() timer:Stop() end) end
+        timer = nil
+    end
+    local function schedule()
+        if not timer then return false end
+        pcall(function() timer:Stop() end)
+        local ok, started = pcall(function() return timer:Start() end)
+        return ok and started ~= false
+    end
+    local function resume_scan()
+        while job do
+            deadline = now() + 0.016
+            local ok, result, detail, pending = coroutine.resume(job, checkpoint, publish_tracks, control)
+            if not ok or coroutine.status(job) == "dead" then
+                stop()
+                if ok then complete(result, detail) else complete(nil, "读取音频轨道失败：" .. tostring(result)) end
+                return
+            end
+            if result == "selected" then
+                if control.accept_selected(detail) then stop(); return end
+            elseif result == "tracks" then
+                show_tracks(detail, pending)
+            elseif result ~= last_track then
+                last_track = result
+                progress(result, detail)
+            end
+            if schedule() then return end
+            -- 计时器不可用时，同步读完剩余部分，避免窗口一直停留在加载状态。
+            timer = nil
+        end
+    end
+    job = coroutine.create(load)
+    local created = pcall(function()
+        timer = ui:Timer({ID = timer_id, Interval = 0, SingleShot = true})
+    end)
+    if not created or not register_ui_timer(timer, resume_scan) or not schedule() then
+        timer = nil
+        resume_scan()
+    end
+    return stop
+end
+
 local function show_audio_track_selection_dialog(audio_sources, scope, fps)
     if not dispatcher or not ui then
         return nil, nil, nil, nil, nil, "无法初始化 Resolve UI"
     end
-    if type(audio_sources) ~= "table" or #audio_sources == 0 then
+    if type(audio_sources) ~= "table" or (#audio_sources == 0 and not audio_sources.load) then
         return nil, nil, nil, nil, nil, "生成范围内没有可读取的本地音频片段"
     end
 
@@ -2062,15 +2499,24 @@ local function show_audio_track_selection_dialog(audio_sources, scope, fps)
     local dialog_cancelled = false
     local qwen_install_requested = false
     local track_rows = {}
+    local tracks_ready = not audio_sources.load
+    local scan_control = {load = audio_sources.load or audio_sources.reload}
+    local confirmed = false
+    local scan_error
+    local SUBFIX_WINDOW_GEOMETRY = SUBFIX_WINDOW_GEOMETRY.for_dialog()
     local selection_window = dispatcher:AddWindow({
         ID = "GenerateSelectionWindow",
         WindowTitle = "SubFix · 生成选区字幕",
-        Geometry = SUBFIX_WINDOW_GEOMETRY.centered_geometry({460, 250, 440, 348}),
     },
     ui:VGroup{
         Spacing = 8,
         ContentsMargins = {12, 12, 12, 18},
-        ui:Label{ID = "GenerateSelectionInfoLabel", Text = "选择用于识别的音频轨道", Weight = 0},
+        ui:HGroup{
+            Weight = 0, Spacing = 6,
+            ui:Label{ID = "GenerateSelectionInfoLabel", Text = tracks_ready and "选择用于识别的音频轨道" or "正在读取音频轨道…", Weight = 1},
+            ui:Button{ID = "GenerateAudioRefreshBtn", Text = "重新检查", Weight = 0, MinimumSize = {0, 20},
+                ToolTip = "忽略缓存，重新检查素材是否可读", Enabled = tracks_ready and scan_control.load ~= nil}
+        },
         ui:Tree{
             ID = "GenerateAudioTrackTree",
             Weight = 1,
@@ -2129,6 +2575,9 @@ local function show_audio_track_selection_dialog(audio_sources, scope, fps)
         ui:VGap(8, 0)
     })
 
+    if not SUBFIX_WINDOW_GEOMETRY.resize(selection_window) then
+        selection_window.Geometry = SUBFIX_WINDOW_GEOMETRY.centered_geometry({460, 250, 440, 348})
+    end
     local items = selection_window:GetItems()
     local project_path = runtime_options.project_reference_path
     local saved_reference = read_generate_reference(project_path)
@@ -2255,7 +2704,7 @@ local function show_audio_track_selection_dialog(audio_sources, scope, fps)
     end
     refresh_reference()
     local track_tree = items and items.GenerateAudioTrackTree or nil
-    if not track_tree then return nil, nil, nil, nil, "无法初始化音频轨道列表" end
+    if not track_tree then return nil, nil, nil, nil, nil, "无法初始化音频轨道列表" end
     pcall(function() track_tree.ColumnCount = 2 end)
     pcall(function() track_tree.HeaderHidden = true end)
     pcall(function() track_tree.RootIsDecorated = false end)
@@ -2741,14 +3190,14 @@ local function show_audio_track_selection_dialog(audio_sources, scope, fps)
             if qwen_download_detail_label then qwen_download_detail_label.Text = "可在模型中心切换识别模型或导入已有模型。" end
             if qwen_download_confirm_btn then
                 qwen_download_confirm_btn.Text = "打开模型中心"
-                qwen_download_confirm_btn.Enabled = true
+                qwen_download_confirm_btn.Enabled = tracks_ready
             end
         else
             if qwen_download_status_label then qwen_download_status_label.Text = "当前功能需要的模型或运行环境尚未就绪。" end
             if qwen_download_detail_label then qwen_download_detail_label.Text = "请在模型中心下载或导入本地模型。豆包生成字幕无需本地模型。" end
             if qwen_download_confirm_btn then
                 qwen_download_confirm_btn.Text = "打开模型中心"
-                qwen_download_confirm_btn.Enabled = true
+                qwen_download_confirm_btn.Enabled = tracks_ready
             end
         end
     end
@@ -2766,6 +3215,7 @@ local function show_audio_track_selection_dialog(audio_sources, scope, fps)
     end
 
     function qwen_download_window.On.GenerateQwenDownloadConfirmBtn.Clicked(ev)
+        if not tracks_ready or dialog_cancelled then return end
         local draft_tracks = {}
         for _, row in ipairs(track_rows) do
             if row.checked then draft_tracks[#draft_tracks + 1] = row.source.track_index end
@@ -2798,36 +3248,55 @@ local function show_audio_track_selection_dialog(audio_sources, scope, fps)
     local last_qwen_click_time = nil
     local doubao_reminder_shown = false
 
-    -- 轨道数量一致时按轨道编号恢复，避免将勾选套到不同的列表行。
-    local restored_tracks, has_restored_track = {}, false
     local full_timeline = scope.source == "full_timeline"
-    if (not full_timeline or runtime_options.model_center_draft)
-        and generate_preferences.audio_track_count == #audio_sources
-        and type(generate_preferences.selected_audio_tracks) == "table" then
-        for _, track_index in ipairs(generate_preferences.selected_audio_tracks) do
-            if type(track_index) == "number" and track_index > 0 and track_index % 1 == 0 then
-                restored_tracks[track_index] = true
+    local item_map = {}
+    local manual_checks
+    local explicit_tracks = {}
+    local checking_tracks = false
+    local retry_message
+    local function populate_tracks(audio_sources)
+        -- 可用轨道可能是首屏列表的子集。显式选择按原轨号保留，不能套用行号。
+        local same_tracks = #track_rows == #audio_sources
+        if same_tracks then
+            for index, row in ipairs(track_rows) do
+                if row.source.track_index ~= audio_sources[index].track_index then same_tracks = false; break end
             end
         end
-        for _, source in ipairs(audio_sources) do
-            if restored_tracks[source.track_index] then has_restored_track = true end
+        if not same_tracks and #track_rows > 0 then
+            track_tree:Clear()
+            track_rows, item_map = {}, {}
         end
-    end
+        -- 轨道数量一致时按轨道编号恢复，避免将勾选套到不同的列表行。
+        local restored_tracks, has_restored_track = {}, false
+        if (not full_timeline or runtime_options.model_center_draft)
+            and generate_preferences.audio_track_count == #audio_sources
+            and type(generate_preferences.selected_audio_tracks) == "table" then
+            for _, track_index in ipairs(generate_preferences.selected_audio_tracks) do
+                if type(track_index) == "number" and track_index > 0 and track_index % 1 == 0 then
+                    restored_tracks[track_index] = true
+                end
+            end
+            for _, source in ipairs(audio_sources) do
+                if restored_tracks[source.track_index] then has_restored_track = true end
+            end
+        end
 
-    local item_map = {}
-    for index, source in ipairs(audio_sources) do
-        local ok_item, item = pcall(function() return track_tree:NewItem() end)
-        if ok_item and item then
-            local checked = full_timeline or index == 1
-            if has_restored_track then checked = restored_tracks[source.track_index] == true end
-            track_rows[index] = {source = source, checked = checked, item = item}
-            set_tree_item_text(item, 0, checked and TRACK_CHECKED_MARK or TRACK_UNCHECKED_MARK)
-            set_tree_item_text(item, 1, format_audio_source_label(source, fps))
-            pcall(function() track_tree:AddTopLevelItem(item) end)
-            item_map[item] = index
+        for index, source in ipairs(audio_sources) do
+            local current = track_rows[index]
+            local ok_item, item = pcall(function() return current and current.item or track_tree:NewItem() end)
+            if ok_item and item then
+                local checked = full_timeline or index == 1
+                if has_restored_track then checked = restored_tracks[source.track_index] == true end
+                if manual_checks then checked = manual_checks[source.track_index] == true end
+                track_rows[index] = {source = source, checked = checked, item = item}
+                set_tree_item_text(item, 0, checked and TRACK_CHECKED_MARK or TRACK_UNCHECKED_MARK)
+                set_tree_item_text(item, 1, format_audio_source_label(source, fps))
+                if not current then pcall(function() track_tree:AddTopLevelItem(item) end) end
+                item_map[item] = index
+            end
         end
+        safe_refresh_tree_widget(track_tree)
     end
-    safe_refresh_tree_widget(track_tree)
 
     local function collect_checked_audio_sources()
         local checked_sources = {}
@@ -2846,12 +3315,18 @@ local function show_audio_track_selection_dialog(audio_sources, scope, fps)
 
     -- 现场模式支持多麦：点击即切换该轨勾选状态（单轨场景自然退化为单选）
     function selection_window.On.GenerateAudioTrackTree.ItemClicked(ev)
+        if scan_control.request or dialog_cancelled then return end
+        retry_message = nil
         local item = get_tree_event_value(ev, {"item", "Item", "currentItem", "CurrentItem"})
         if not item then item = get_selected_tree_node(track_tree) end
         if not item then return end
         local row_index = item_map[item]
         if row_index and track_rows[row_index] then
             set_track_checked(track_rows[row_index], not track_rows[row_index].checked)
+            local changed = track_rows[row_index]
+            explicit_tracks[changed.source.track_index] = changed.checked or nil
+            manual_checks = {}
+            for _, row in ipairs(track_rows) do manual_checks[row.source.track_index] = row.checked end
             safe_refresh_tree_widget(track_tree)
         end
     end
@@ -2894,58 +3369,210 @@ local function show_audio_track_selection_dialog(audio_sources, scope, fps)
         end
     end
 
+    local function checked_track_ids()
+        local ids = {}
+        for _, row in ipairs(track_rows) do
+            if row.checked then ids[row.source.track_index] = true end
+        end
+        return ids
+    end
+
+    local function set_waiting(waiting)
+        for _, id in ipairs({"GenerateAudioTrackTree", "GenerateSubtitleLengthStandardBtn",
+            "GenerateSubtitleLengthShortBtn", "GenerateSubtitleEngineQwenBtn", "GenerateSubtitleEngineDoubaoBtn",
+            "GenerateHotwordToggleBtn", "GenerateHotwordManageBtn", "GenerateReferenceToggleBtn",
+            "GenerateReferenceManageBtn"}) do
+            items[id].Enabled = not waiting
+        end
+        items.GenerateSelectionConfirmBtn.Text = waiting and "准备中…" or "生成"
+        items.GenerateSelectionConfirmBtn.Enabled = not waiting and not scan_error
+        items.GenerateAudioRefreshBtn.Enabled = not waiting and scan_control.load ~= nil and (tracks_ready or scan_error ~= nil)
+        if waiting then items.GenerateSelectionInfoLabel.Text = "正在检查音轨，完成后自动生成…" end
+    end
+
     function selection_window.On.GenerateSelectionConfirmBtn.Clicked(ev)
+        if dialog_cancelled or confirmed or scan_control.request or scan_error then return end
         if not reference_fits() then return end
-        remember_reference()
-        selected_audio_sources = collect_checked_audio_sources()
-        if #selected_audio_sources < 1 then
-            selected_audio_sources = nil
-            if items and items.GenerateSelectionInfoLabel then
-                items.GenerateSelectionInfoLabel.Text = "现场模式至少选择一条音频轨道"
-            end
+        local ids = checked_track_ids()
+        if #track_rows > 0 and not next(ids) then
+            items.GenerateSelectionInfoLabel.Text = "现场模式至少选择一条音频轨道"
             return
+        end
+        -- 首屏还没核对素材时，自动勾选沿用原有规则。用户手选的轨号始终优先。
+        local request = {required = {}, hotwords_enabled = hotwords_enabled}
+        if manual_checks or (#track_rows > 0 and not checking_tracks) then
+            request.tracks = ids
+            for index in pairs(explicit_tracks) do
+                if ids[index] then request.required[index] = true end
+            end
+        elseif not full_timeline and not generate_preferences.audio_track_count then
+            request.first = true
         end
         selected_max_chars = read_selected_max_chars()
         selected_backend = read_selected_backend()
         selected_hotwords_json = hotwords_enabled and resolve_asr_paths().hotwords or nil
+        request.reference = reference_enabled and reference_text or ""
+        scan_control.request = request
+        retry_message = nil
+        if tracks_ready then
+            scan_control.accept_selected(audio_sources)
+        else
+            set_waiting(true)
+        end
+    end
+
+    function scan_control.accept_selected(verified)
+        local request = scan_control.request
+        if not request or confirmed or dialog_cancelled then return false end
+        local chosen = {}
+        if request.tracks then
+            for _, source in ipairs(verified) do
+                if request.tracks[source.track_index] then
+                    chosen[#chosen + 1] = source
+                    request.required[source.track_index] = nil
+                end
+            end
+        elseif request.first and verified[1] then
+            chosen = {verified[1]}
+        elseif tracks_ready then
+            chosen = collect_checked_audio_sources()
+        end
+        local missing = next(request.required)
+        if #chosen == 0 or missing then
+            scan_control.request = nil
+            set_waiting(false)
+            retry_message = missing and string.format("A%d 没有可用片段，请重新选择", missing)
+                or "所选音轨没有可用片段，请重新选择"
+            items.GenerateSelectionInfoLabel.Text = retry_message
+            return false
+        end
+        remember_reference()
         if selected_backend == "auto" then
             local qwen_status = inspect_local_qwen(resolve_asr_paths())
             if not qwen_status.ready or not file_exists(qwen_status.aligner or "") then
+                scan_control.request = nil
+                set_waiting(false)
                 runtime_options.model_center_focus = nil
-                open_qwen_download_dialog()
-                return
+                items.GenerateSelectionInfoLabel.Text = "请先在模型中心准备本地模型"
+                show_qwen_status({ready = false})
+                pcall(function() qwen_download_window:Show() end)
+                return false
             end
         end
-        -- 记住本次生成选项，下次打开对话框时恢复。
+        selected_audio_sources = chosen
+        runtime_options.reference_text = request.reference
+        hotwords_enabled = request.hotwords_enabled
+        confirmed = true
         local selected_audio_tracks = {}
         for _, source in ipairs(selected_audio_sources) do
             selected_audio_tracks[#selected_audio_tracks + 1] = source.track_index
         end
-        local remembered_track_count = not full_timeline and #audio_sources or nil
+        -- 只查了所选轨时尚不知道完整的可用轨数，不用局部结果覆盖已保存的轨道偏好。
+        local remembered_track_count = not full_timeline and not checking_tracks and #track_rows or nil
         save_last_engine_backend(selected_backend, selected_max_chars, hotwords_enabled, remembered_track_count, selected_audio_tracks)
+        pcall(function() selection_window:Hide() end)
+        pcall(function() dispatcher:ExitLoop() end)
+        return true
+    end
+
+    local stop_scan
+    local function cancel_selection()
+        dialog_cancelled = true
+        scan_control.request = nil
+        if stop_scan then stop_scan() end
+        if refresh_reference() <= 10000 then remember_reference() end
+        selected_audio_sources = nil
         pcall(function() selection_window:Hide() end)
         pcall(function() dispatcher:ExitLoop() end)
     end
 
     function selection_window.On.GenerateSelectionCancelBtn.Clicked(ev)
-        if refresh_reference() <= 10000 then remember_reference() end
-        dialog_cancelled = true
-        selected_audio_sources = nil
-        pcall(function() selection_window:Hide() end)
-        pcall(function() dispatcher:ExitLoop() end)
+        cancel_selection()
     end
 
     function selection_window.On.GenerateSelectionWindow.Close(ev)
-        if refresh_reference() <= 10000 then remember_reference() end
-        dialog_cancelled = true
-        selected_audio_sources = nil
-        pcall(function() selection_window:Hide() end)
-        pcall(function() dispatcher:ExitLoop() end)
+        cancel_selection()
     end
 
+    local function show_track_list(options, pending)
+        checking_tracks = pending == true
+        populate_tracks(options)
+        if scan_control.request then
+            if not checking_tracks and not scan_control.request.tracks then
+                scan_control.request.tracks = checked_track_ids()
+            end
+            return
+        end
+        items.GenerateSelectionInfoLabel.Text = checking_tracks and "正在核对可用音轨，可先勾选…"
+            or "可先勾选音轨，正在读取剩余片段…"
+    end
+    items.GenerateSelectionConfirmBtn.Enabled = true
+    if tracks_ready then populate_tracks(audio_sources) end
     selection_window:Show()
-    dispatcher:RunLoop()
+    SUBFIX_WINDOW_GEOMETRY.start(selection_window, function()
+        return {reference_window, doubao_key_window, doubao_reminder_window, qwen_download_window,
+                hotword_library_window, hotword_clear_confirm_window}
+    end, scan_control)
+    function scan_control.start()
+        stop_scan = start_audio_scan(scan_control.load, function(track, count)
+            if dialog_cancelled or retry_message then return end
+            if scan_control.request then
+                items.GenerateSelectionInfoLabel.Text = string.format("正在检查 A%d，完成后自动生成…", track)
+                return
+            end
+            if checking_tracks then
+                items.GenerateSelectionInfoLabel.Text = string.format("正在核对可用音轨 %d/%d，可先勾选…", track, count)
+            elseif #track_rows == 0 then
+                items.GenerateSelectionInfoLabel.Text = string.format("正在读取音频轨道… %d/%d", track, count)
+            end
+        end, function(sources, err)
+            if dialog_cancelled then return end
+            if not sources or #sources == 0 then
+                scan_error = err or "生成范围内没有可读取的本地音频片段"
+                scan_control.request = nil
+                set_waiting(false)
+                populate_tracks({})
+                items.GenerateSelectionInfoLabel.Text = scan_error
+                return
+            end
+            audio_sources = sources
+            if checking_tracks or #track_rows == 0 then
+                populate_tracks(sources)
+            else
+                -- 列表按轨号排列，补齐片段时保留用户在扫描期间的勾选。
+                for index, row in ipairs(track_rows) do row.source = sources[index] end
+            end
+            checking_tracks = false
+            tracks_ready = true
+            items.GenerateAudioRefreshBtn.Enabled = not scan_control.request
+            if qwen_download_confirm_btn then qwen_download_confirm_btn.Enabled = true end
+            if scan_control.request then
+                scan_control.accept_selected(sources)
+            else
+                items.GenerateSelectionInfoLabel.Text = retry_message or ((scan_control.cache_hits or 0) > 0
+                    and "音轨已就绪 · 已复用素材检查结果" or "选择用于识别的音频轨道")
+            end
+        end, function(options, pending)
+            if dialog_cancelled then return end
+            show_track_list(options, pending)
+        end, scan_control)
+    end
+    function selection_window.On.GenerateAudioRefreshBtn.Clicked(ev)
+        if confirmed or dialog_cancelled or scan_control.request or not scan_control.load then return end
+        if not tracks_ready and not scan_error then return end
+        tracks_ready, checking_tracks, scan_error, retry_message = false, true, nil, nil
+        scan_control.force_refresh, scan_control.cache_hits = true, 0
+        populate_tracks({})
+        set_waiting(false)
+        if qwen_download_confirm_btn then qwen_download_confirm_btn.Enabled = false end
+        items.GenerateSelectionInfoLabel.Text = "正在重新检查素材…"
+        scan_control.start()
+    end
+    if not tracks_ready then scan_control.start() end
+    local loop_ok, loop_err = pcall(function() dispatcher:RunLoop() end)
+    if stop_scan then stop_scan() end
     pcall(function() selection_window:Hide() end)
+    SUBFIX_WINDOW_GEOMETRY.stop()
     pcall(function() reference_window:Hide() end)
     pcall(function() doubao_key_window:Hide() end)
     pcall(function() doubao_reminder_window:Hide() end)
@@ -2953,28 +3580,13 @@ local function show_audio_track_selection_dialog(audio_sources, scope, fps)
     pcall(function() if hotword_library_window then hotword_library_window:Hide() end end)
     pcall(function() if hotword_clear_confirm_window then hotword_clear_confirm_window:Hide() end end)
 
+    if not loop_ok then error(loop_err) end
+    if scan_error then return nil, nil, nil, nil, nil, scan_error end
     if qwen_install_requested then
         return nil, nil, nil, nil, nil, "__subfix_model_center__"
     end
-
-    if not selected_audio_sources and not dialog_cancelled then
-        selected_audio_sources = collect_checked_audio_sources()
-        selected_max_chars = read_selected_max_chars()
-        selected_backend = read_selected_backend()
-        selected_hotwords_json = hotwords_enabled and resolve_asr_paths().hotwords or nil
-        if #selected_audio_sources > 0 then
-            print("[SubFix Generate] 音频轨选择窗口提前退出，使用默认勾选轨道")
-        end
-    end
-
-    if not selected_audio_sources then
-        return nil, nil, nil, nil, nil, "已取消"
-    end
-    if #selected_audio_sources == 0 then
-        return nil, nil, nil, nil, nil, "请至少选择一个音频轨道"
-    end
-    if refresh_reference() > 10000 and reference_enabled then return nil, nil, nil, nil, nil, "参考文稿过长" end
-    runtime_options.reference_text = reference_enabled and reference_text or ""
+    -- 只有显式点击并且所选片段已核对完成才允许进入生成流程。
+    if dialog_cancelled or not confirmed then return nil, nil, nil, nil, nil, "已取消" end
     return selected_audio_sources, subtitle_mode, selected_max_chars, selected_backend, selected_hotwords_json, nil
 end
 
@@ -3230,15 +3842,9 @@ local function finish_generate_progress_window(progress_state, status, message)
 end
 
 local function summarize_doubao_asr_failure_reason(reason)
-    local text = trim_text(tostring(reason or "豆包 ASR 请求失败"))
-    text = text:gsub("[\r\n]+", " ")
-    local marker_start, marker_end = text:find("豆包 ASR 失败", 1, true)
-    if marker_start then
-        text = trim_text(text:sub(marker_end + 1):gsub("^[（(][^）)]*[）)]%s*[:：]?%s*", ""))
-    end
-    if text == "" then text = "豆包 ASR 请求失败" end
-    if #text > 180 then text = text:sub(1, 177) .. "..." end
-    return text
+    local text = trim_text(tostring(reason or ""))
+    if text == "" then return "豆包 ASR 请求失败" end
+    return text:match("豆包 ASR 失败[^\r\n]*") or text
 end
 
 local function is_doubao_asr_failure(reason)
@@ -4058,6 +4664,7 @@ local function generate_selection_subtitles()
     local project = pm and pm:GetCurrentProject()
     local timeline = project and project:GetCurrentTimeline()
     if not project or not timeline then error("没有打开的时间线") end
+    local read_generation_target = generation_target_reader(pm, project, timeline)
     runtime_options.project_reference_path = project_reference_path(project)
 
     local fps = parse_fps(timeline:GetSetting("timelineFrameRate"))
@@ -4073,15 +4680,30 @@ local function generate_selection_subtitles()
         ((tonumber(scope.end_frame) or 0) - (tonumber(scope.start_frame) or 0)) / math.max(1, fps),
         scope.item_name and scope.item_name ~= "" and (" item=" .. tostring(scope.item_name)) or ""
     ))
-    local track_items, track_err = ensure_subtitle_track_exists(TARGET_SUBTITLE_TRACK, timeline)
-    if not track_items then error(track_err) end
-
-    local audio_sources, audio_err = collect_audio_sources_for_scope(timeline, scope, fps)
-    if not audio_sources then error(audio_err) end
-    local raw_audio_source_count = #audio_sources
-    audio_sources = build_audio_track_options_for_dialog(audio_sources)
-    if raw_audio_source_count ~= #audio_sources then
-        print(string.format("[SubFix Generate] 音频候选已按轨道折叠: %d -> %d", raw_audio_source_count, #audio_sources))
+    -- 模型中心返回时直接复用已扫描的轨道，重新打开生成窗口才重新读取时间线。
+    local audio_sources = {}
+    function audio_sources.load(on_progress, publish_tracks, control)
+        local scope = setmetatable({project = project, on_progress = on_progress, group_by_track = true, control = control}, {__index = scope})
+        if control then
+            scope.on_selected = function(found)
+                control.publish_selected(build_audio_track_options_for_dialog(found))
+            end
+        end
+        if publish_tracks then
+            scope.on_track_names = function(options) publish_tracks(options, true) end
+            scope.on_tracks = function(found)
+                publish_tracks(build_audio_track_options_for_dialog(found, true))
+            end
+        end
+        local sources, audio_err = collect_audio_sources_for_scope(timeline, scope, fps)
+        if not sources then return nil, audio_err end
+        local reload = audio_sources.load or audio_sources.reload
+        audio_sources = build_audio_track_options_for_dialog(sources)
+        audio_sources.reload = reload
+        if #sources ~= #audio_sources then
+            print(string.format("[SubFix Generate] 音频候选已按轨道折叠: %d -> %d", #sources, #audio_sources))
+        end
+        return audio_sources
     end
     local selected_audio_sources = nil
     -- 模式选择下拉已移除，固定使用现场模式
@@ -4102,6 +4724,16 @@ local function generate_selection_subtitles()
         if not center_ok then error(center_err or "无法打开模型中心") end
     end
     if not selected_audio_sources then error(selection_err or "已取消") end
+    local target_err
+    project, timeline, target_err = read_generation_target()
+    if not timeline then error(target_err) end
+    local current_scope = read_generation_scope(timeline, fps)
+    if not current_scope or current_scope.source ~= scope.source
+        or current_scope.start_frame ~= scope.start_frame or current_scope.end_frame ~= scope.end_frame then
+        error("生成范围已变化，请重新打开生成选区字幕")
+    end
+    local track_items, track_err = ensure_subtitle_track_exists(TARGET_SUBTITLE_TRACK, timeline)
+    if not track_items then error(track_err) end
     local selected_track_sources = collect_selected_track_sources(selected_audio_sources)
     if type(selected_track_sources) ~= "table" or #selected_track_sources == 0 then
         error("所选轨道没有可识别音频片段")

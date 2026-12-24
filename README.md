@@ -1,6 +1,10 @@
-# SubFix v3.5.2
+# SubFix v3.5.3
 
 DaVinci Resolve 字幕插件。口播、现场、单段和批量字幕生成统一使用 v5。
+
+## 快速打开和搜索
+
+有缓存时，「找个字幕」会先显示上次的字幕，准备期间可搜索，核对完成后再编辑。「生成选区字幕」会复用素材检查结果，外部素材状态变化时可点击「重新检查」。字幕文本和素材检查缓存保存在本机的 `~/Library/Caches/SubFix/SubtitleTracks` 和 `~/Library/Caches/SubFix/AudioChecks`。
 
 ## 多时间线字幕搜索
 
@@ -8,7 +12,7 @@ DaVinci Resolve 字幕插件。口播、现场、单段和批量字幕生成统�
 
 ## 安装
 
-从 [SubFix 官网](https://subfix.xiaohaoh.cn/download/) 下载完整安装包，或在 v3.5.0 或 v3.5.1 插件内点击「检查更新」和「下载并安装」，安装后完全退出并重新启动 DaVinci Resolve。旧版可覆盖安装。支持 Apple Silicon Mac，安装包未签名。
+从 [SubFix 官网](https://subfix.xiaohaoh.cn/download/) 下载完整安装包，或在 v3.5.x 插件内点击「检查更新」和「下载并安装」，安装后完全退出并重新启动 DaVinci Resolve。旧版可覆盖安装。支持 Apple Silicon Mac，安装包未签名。
 
 v3.5.0 首次检查仍需访问 GitHub Pages 或 GitHub Releases。v3.5.1 起优先访问 SubFix 官网。新的备用下载机制在升级到 v3.5.2 后生效。
 
@@ -18,7 +22,7 @@ v3.5.0 首次检查仍需访问 GitHub Pages 或 GitHub Releases。v3.5.1 起优
 
 本快照包含插件运行代码和安装包构建脚本。私人字幕、项目样本、开发记录和依赖这些样本的内部测试不在公开快照中。旧副本和平台缓存需要单独处理，不能保证已下载的资料被收回。
 
-完整构建使用 `build_subfix_test_package.sh`，需要 `.subfix_support/qwen3-asr.cpp/build` 中已编译的 Qwen 运行时，并设置 `VERSION=3.5.2`。不需要把模型权重放入安装载荷。脚本内置 Python 与 FFmpeg 下载、校验和打包流程。 `build_pkg.sh` 仅生成轻量包。
+完整构建使用 `build_subfix_test_package.sh`，需要 `.subfix_support/qwen3-asr.cpp/build` 中已编译的 Qwen 运行时，并设置 `VERSION=3.5.3`。不需要把模型权重放入安装载荷。脚本内置 Python 与 FFmpeg 下载、校验和打包流程。 `build_pkg.sh` 仅生成轻量包。
 
 v5 复用了 `subfix_generate_v4.py` 中的基础算法；文件名不代表仍可选择旧引擎。公开配置不包含原始训练字幕，保留已公开的运行配置。模型权重独立分发。
 
@@ -42,7 +46,9 @@ v5 复用了 `subfix_generate_v4.py` 中的基础算法；文件名不代表仍�
 
 macOS 缓存位置为 `~/Library/Caches/SubFix/doubao_asr_v2`，其他平台为 `~/.cache/SubFix/doubao_asr_v2`；可用 `SUBFIX_DOUBAO_CACHE_DIR` 指定目录。缓存包含转写文本、时间戳和任务 ID，不保存音频或密钥；macOS 文件权限为 `0600`，仅当前用户可读写。缓存会保留以供续跑，清理前请确认不再需要恢复未完成任务。
 
-若服务端持续无法确认原任务状态，插件保留断点并报出请求 ID，不自动换 ID 重提；可据此联系服务商核查。磁盘空间不足或缓存损坏会明确报错。修复前未保存的识别结果无法追溯恢复；续跑只复用识别阶段，后续字幕校验、对齐与分句仍会重新执行。
+标准版在 macOS 上会等待同一片段正在进行的识别。连续三次查询返回 45000092 时，点「重试」可重新提交这个片段，已完成片段继续复用。
+
+若服务端持续无法确认其他任务状态，插件保留断点并报出请求 ID，不自动换 ID 重提；可据此联系服务商核查。磁盘空间不足或缓存损坏会明确报错。修复前未保存的识别结果无法追溯恢复；续跑只复用识别阶段，后续字幕校验、对齐与分句仍会重新执行。
 
 ## 同帧字幕边界修复
 

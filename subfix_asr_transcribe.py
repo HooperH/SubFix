@@ -29,6 +29,7 @@ import urllib.error
 import urllib.request
 import uuid
 import wave
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import partial
 from collections import Counter
@@ -652,6 +653,8 @@ DOUBAO_ASR_V2_NON_ERROR_STATUS_CODES = frozenset(
 )
 DOUBAO_ASR_V2_MAX_QUERY_ATTEMPTS = 60
 DOUBAO_ASR_V2_MAX_TRANSIENT_ERRORS = 5
+DOUBAO_ASR_V2_TASK_NOT_FOUND = "45000092"
+DOUBAO_ASR_V2_NOT_FOUND_CONFIRMATIONS = 3
 DOUBAO_ASR_V2_QUERY_BACKOFF_SECONDS = 0.5
 DOUBAO_ASR_V2_QUERY_MAX_BACKOFF_SECONDS = 2.0
 QWEN3_ASR_MODEL = "Qwen/Qwen3-ASR-1.7B"
@@ -5094,6 +5097,37 @@ def _doubao_asr_v2_post(
     return status_code, response_payload, log_id
 
 
+@contextmanager
+def _doubao_window_lock(path: Path):
+    """Keep another generation from polling a pending ID before submit returns."""
+    if os.name != "posix":
+        yield False
+        return
+    import fcntl
+
+    # Checkpoints are atomically replaced. Lock a stable file next to them instead.
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        lock = path.with_suffix(".lock").open("a")
+    except OSError as exc:
+        raise RuntimeError("无法打开豆包断点缓存锁，请检查缓存目录权限") from exc
+    with lock:
+        waited = False
+        deadline = time.monotonic() + DOUBAO_ASR_TIMEOUT_SECONDS
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("另一个生成任务仍在识别同一段音频，请稍后重试。")
+                waited = True
+                time.sleep(0.1)
+            except OSError as exc:
+                raise RuntimeError("无法锁定豆包断点缓存，已暂停提交。") from exc
+        yield waited
+
+
 def transcribe_doubao_asr_v2(
     audio_path: Path, model: str, language: str | None, *, context: str = "",
 ) -> dict[str, Any]:
@@ -5134,10 +5168,27 @@ def transcribe_doubao_asr_v2(
         submit_body["request"]["corpus"] = {"context": context}
     checkpoint_path = _doubao_checkpoint_path(audio_bytes, submit_body, api_key, model, language)
     checkpoint = _read_doubao_checkpoint(checkpoint_path)
-    if checkpoint.get("state") == "complete":
-        payload = checkpoint["payload"]
-        payload["diagnostic"]["cache_hit"] = True
-        return payload
+    if checkpoint.get("state") != "complete":
+        with _doubao_window_lock(checkpoint_path) as waited:
+            saw_pending = checkpoint.get("state") == "pending"
+            checkpoint = _read_doubao_checkpoint(checkpoint_path)
+            if (waited or saw_pending) and not checkpoint:
+                raise RuntimeError("另一项识别未能完成，请确认后点击“重试”重新提交此段音频。")
+            if checkpoint.get("state") != "complete":
+                return _run_doubao_window(
+                    checkpoint_path, checkpoint, submit_headers, submit_body, model, language,
+                )
+    payload = checkpoint["payload"]
+    payload["diagnostic"]["cache_hit"] = True
+    return payload
+
+
+def _run_doubao_window(
+    checkpoint_path: Path, checkpoint: dict[str, Any], submit_headers: dict[str, str],
+    submit_body: dict[str, Any], model: str, language: str | None,
+) -> dict[str, Any]:
+    submit_request_id = submit_headers["X-Api-Request-Id"]
+    api_key = submit_headers["X-Api-Key"]
 
     submit_status, submit_log_id = "", ""
     task_id = checkpoint.get("task_id") or submit_request_id
@@ -5175,6 +5226,7 @@ def transcribe_doubao_asr_v2(
     query_log_ids: list[str] = []
     query_status_codes: list[str] = []
     transient_errors = 0
+    missing_task_polls = 0
     for attempt in range(1, DOUBAO_ASR_V2_MAX_QUERY_ATTEMPTS + 1):
         if attempt > 1:
             time.sleep(min(DOUBAO_ASR_V2_QUERY_MAX_BACKOFF_SECONDS, DOUBAO_ASR_V2_QUERY_BACKOFF_SECONDS * (attempt - 1)))
@@ -5183,6 +5235,7 @@ def transcribe_doubao_asr_v2(
                 DOUBAO_ASR_V2_QUERY_ENDPOINT, query_headers, {}, "结果查询",
             )
         except _DoubaoTransientError as exc:
+            missing_task_polls = 0
             transient_errors += 1
             if transient_errors >= DOUBAO_ASR_V2_MAX_TRANSIENT_ERRORS or attempt == DOUBAO_ASR_V2_MAX_QUERY_ATTEMPTS:
                 raise RuntimeError(f"{exc}；恢复重试已达上限。{recovery_hint}") from exc
@@ -5194,6 +5247,19 @@ def transcribe_doubao_asr_v2(
             query_log_ids.append(query_log_id)
         if query_status:
             query_status_codes.append(query_status)
+        if query_status == DOUBAO_ASR_V2_TASK_NOT_FOUND:
+            missing_task_polls += 1
+            if missing_task_polls < DOUBAO_ASR_V2_NOT_FOUND_CONFIRMATIONS:
+                continue
+            # Keep the ID for diagnosis. A replacement can be submitted on the next run.
+            _write_doubao_checkpoint(checkpoint_path, {
+                "state": "rejected", "task_id": task_id, "status_code": query_status,
+            })
+            raise RuntimeError(
+                f"豆包连续 {missing_task_polls} 次查询此段音频都返回 {query_status}。"
+                f"点击“重试”将重新提交此段音频，已完成的片段会从缓存读取。请求 ID：{task_id}"
+            )
+        missing_task_polls = 0
         if query_status and query_status not in DOUBAO_ASR_V2_NON_ERROR_STATUS_CODES:
             raise RuntimeError(f"豆包标准版结果查询返回错误状态 {query_status}；{recovery_hint}")
         result = query_payload.get("result")
@@ -5210,7 +5276,7 @@ def transcribe_doubao_asr_v2(
                 "text": str(result.get("text") or "").strip(),
                 "diagnostic": {
                     "resource_id": DOUBAO_ASR_V2_RESOURCE_ID,
-                    "hotword_context_status": "submitted" if context else "not_requested",
+                    "hotword_context_status": "submitted" if "corpus" in submit_body["request"] else "not_requested",
                     "submit_endpoint": DOUBAO_ASR_V2_SUBMIT_ENDPOINT,
                     "query_endpoint": DOUBAO_ASR_V2_QUERY_ENDPOINT,
                     "task_id": task_id,

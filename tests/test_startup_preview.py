@@ -8,6 +8,23 @@ from test_normalize_length_options import run_lua
 SOURCE = (Path(__file__).resolve().parents[1] / "SubFix.lua").read_text()
 
 
+@pytest.mark.parametrize("x,y,expected_x,expected_y", [
+    (1059, 544, 1059, 544),  # Qt's initial placement on the 2560-wide display
+    (2125, 1058, 2125, 1058),  # exactly inside the bottom right corner
+    (2126, 1058, 1062, 544),
+    (100, 29, 1062, 544),
+])
+def test_mini_keeps_first_frame_unless_out_of_bounds(run_lua, x, y, expected_x, expected_y):
+    geometry = SOURCE[SOURCE.index("function SUBFIX_WINDOW_GEOMETRY.center_in_bounds"):SOURCE.index("-- ========== 全局状态")]
+    run_lua("SUBFIX_WINDOW_GEOMETRY = {}\n" + geometry + f'''
+        local initial = {{{x}, {y}, 435, 382}}
+        local window = {{Geometry=initial}}
+        SUBFIX_WINDOW_GEOMETRY.finish_mini_placement(window, initial, {{x=0, y=30, width=2560, height=1410}})
+        assert(window.Geometry[1] == {expected_x} and window.Geometry[2] == {expected_y})
+        if initial[1] == {expected_x} then assert(window.Geometry == initial) end
+    ''')
+
+
 def test_mini_placement_uses_resolve_screen_and_respects_window_movement(run_lua):
     geometry = SOURCE[SOURCE.index("function SUBFIX_WINDOW_GEOMETRY.center_in_bounds"):SOURCE.index("-- ========== 全局状态")]
     run_lua("SUBFIX_WINDOW_GEOMETRY = {}\n" + geometry + '''

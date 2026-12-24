@@ -37,6 +37,38 @@ def run_lua():
         lua.lua_close(state)
 
 
+def test_cloud_failure_dialog_preserves_window_name_and_full_chinese_error(run_lua):
+    start = SOURCE.index("local function summarize_doubao_asr_failure_reason(")
+    end = SOURCE.index("local function is_doubao_asr_failure(", start)
+    run_lua("local function trim_text(s) return s:match('^%s*(.-)%s*$') end\n"
+            + SOURCE[start:end] + '''
+        local message = "豆包 ASR 失败（track_003_window_0132.wav）: " .. string.rep("查询失败", 25) .. "请求 ID：abc"
+        assert(summarize_doubao_asr_failure_reason("日志前缀\\n" .. message .. "\\n其他日志") == message)
+    ''')
+
+
+def test_writeback_refreshes_handles_only_for_original_generation_target(run_lua):
+    identity = SOURCE[SOURCE.index("local function resolve_object_id("):SOURCE.index("local function project_reference_path(")]
+    reader = SOURCE[SOURCE.index("local function generation_target_reader("):SOURCE.index("local function get_mark_value(")]
+    run_lua("local function trim_text(s) return s end\n" + identity + reader + '''
+        local function object(id) return {GetUniqueId = function() return id end} end
+        local p, t = object("p"), object("t")
+        local pm = {GetCurrentProject = function() return p end}
+        local read = generation_target_reader(pm, p, t)
+        p, t = object("p"), object("t")
+        p.GetCurrentTimeline = function() return t end
+        local project, timeline = read()
+        assert(project == p and timeline == t)
+        t = object("other")
+        assert(not read())
+        t = object("t")
+        p.GetUniqueId = function() return "other" end
+        assert(not read())
+        pm.GetCurrentProject = function() error("offline") end
+        assert(not read())
+    ''')
+
+
 @pytest.mark.parametrize("mode", ["success", "failed_exit", "exit_only", "failed_no_exit", "dead", "missing_pid", "cancel", "long_running"])
 def test_progress_loop_finishes_and_preserves_only_failure_logs(run_lua, mode):
     body = SOURCE[SOURCE.index("local function progress_payload_signature("):SOURCE.index("local function run_asr_helper_with_progress(")]

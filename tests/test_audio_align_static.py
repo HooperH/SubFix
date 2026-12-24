@@ -1599,15 +1599,12 @@ def test_refresh_selection_scope_filters_before_reading_subtitle_text():
         "local function refresh_subtitles",
         "-- ========== 全局刷新函数",
     )
-    item_loop_body = body_between(
-        "    for i, item in ipairs(items) do\n        local start_frame = (get_start or item.GetStart)(item) or 0",
-        "sort_rows_by_timing(rows)",
-    )
+    item_loop_body = refresh_body.split("for i, item in ipairs(items) do", 1)[1].split("sort_rows_by_timing(rows)", 1)[0]
 
     assert "read_timeline_work_scope(timeline" in refresh_body
     assert "current_work_scope = work_scope" in refresh_body
     assert "range_intersects_selection(start_frame, end_frame, current_work_scope)" in item_loop_body
-    assert item_loop_body.index("range_intersects_selection(start_frame, end_frame, current_work_scope)") < item_loop_body.index("(get_name or item.GetName)(item)")
+    assert item_loop_body.index("range_intersects_selection(start_frame, end_frame, current_work_scope)") < item_loop_body.index("local name =")
     assert "sync_work_scope_ui(window)" in refresh_body
     assert "reset_pending_review_session()" in refresh_body
 
@@ -1719,7 +1716,7 @@ def test_generate_selection_subtitles_subplugin_exists_and_reads_generation_scop
     assert "function generate_selection_subtitles" in GENERATOR_CORE_SOURCE
 
     body = GENERATOR_CORE_SOURCE[
-        GENERATOR_CORE_SOURCE.index("function generate_selection_subtitles") : GENERATOR_CORE_SOURCE.index("local ok, err = pcall")
+        GENERATOR_CORE_SOURCE.index("function generate_selection_subtitles") : GENERATOR_CORE_SOURCE.index("function SubFixGenerateSelectionCore.run(options)")
     ]
     guard_pos = body.index("scope.mode ~= WORK_SCOPE_MODE_SELECTION")
     helper_pos = body.index("collect_audio_sources_for_scope")
@@ -1765,7 +1762,7 @@ def test_generate_selection_subtitles_subplugin_accepts_single_sided_timeline_ma
 
 def test_generate_selection_subtitles_subplugin_defaults_to_full_timeline_without_clip_or_playhead_fallback():
     body = GENERATOR_CORE_SOURCE[
-        GENERATOR_CORE_SOURCE.index("function generate_selection_subtitles") : GENERATOR_CORE_SOURCE.index("local ok, err = pcall")
+        GENERATOR_CORE_SOURCE.index("function generate_selection_subtitles") : GENERATOR_CORE_SOURCE.index("function SubFixGenerateSelectionCore.run(options)")
     ]
     scope_body = GENERATOR_CORE_SOURCE[
         GENERATOR_CORE_SOURCE.index("local function read_generation_scope") : GENERATOR_CORE_SOURCE.index("local function get_audio_item_source_offset_frames")
@@ -1948,17 +1945,17 @@ def test_generate_selection_live_mode_preserves_speaker_fields_and_skips_track_p
     assert "merge_generated_rows_with_track_priority" in generate_body
 
 
-def test_generate_selection_subtitles_subplugin_uses_checked_audio_if_dialog_loop_exits_unexpectedly():
+def test_generate_selection_subtitles_subplugin_requires_confirmation_even_if_loop_exits():
     dialog_body = GENERATOR_CORE_SOURCE[
         GENERATOR_CORE_SOURCE.index("local function show_audio_track_selection_dialog") : GENERATOR_CORE_SOURCE.index("local function progress_elapsed_text")
     ]
 
     assert "local dialog_cancelled = false" in dialog_body
     assert "local function collect_checked_audio_sources()" in dialog_body
-    assert "selected_audio_sources = collect_checked_audio_sources()" in dialog_body
+    assert "chosen = collect_checked_audio_sources()" in dialog_body
     assert "dialog_cancelled = true" in dialog_body
-    assert "if not selected_audio_sources and not dialog_cancelled then" in dialog_body
-    assert "音频轨选择窗口提前退出，使用默认勾选轨道" in dialog_body
+    assert "if dialog_cancelled or not confirmed then" in dialog_body
+    assert "音频轨选择窗口提前退出，使用默认勾选轨道" not in dialog_body
 
 
 def test_generate_selection_subtitles_subplugin_uses_selected_tracks_batch_plan():
@@ -2120,7 +2117,7 @@ def test_generate_selection_subtitles_subplugin_uses_single_monotonic_progress_b
         GENERATOR_CORE_SOURCE.index("local function parse_progress_payload") : GENERATOR_CORE_SOURCE.index("local function build_asr_helper_command")
     ]
     generate_body = GENERATOR_CORE_SOURCE[
-        GENERATOR_CORE_SOURCE.index("function generate_selection_subtitles") : GENERATOR_CORE_SOURCE.index("local ok, err = pcall")
+        GENERATOR_CORE_SOURCE.index("function generate_selection_subtitles") : GENERATOR_CORE_SOURCE.index("function SubFixGenerateSelectionCore.run(options)")
     ]
 
     assert 'number_field("progress_index")' in progress_body
@@ -2347,13 +2344,10 @@ def test_work_scope_ui_does_not_add_visible_layout_labels():
     assert "选区字幕数量" not in source
     assert 'return string.format("选区｜%d 条", count)' in source
     assert 'return string.format("全片｜%d 条", count)' in source
-    load_label_body = body_between(
-        "local function set_load_status_label",
-        "local function set_subtitle_loaded_state",
-    )
-    assert 'html_text:find("全片｜", 1, true)' in load_label_body
-    assert 'html_text:find("选区｜", 1, true)' in load_label_body
-    assert "✅ 已加载" in load_label_body
+    load_label_body = body_between("local function set_load_status_label", "local function set_mini_subtitle_area_state")
+    assert "全片｜" not in load_label_body and "选区｜" not in load_label_body
+    assert "SEARCH_VIEW.completed_label" in load_label_body
+    assert 'ID = "MiniLoadStatusLabel",\n            Text = SEARCH_VIEW.preparing_label' in source
 
 
 def test_selection_composite_reuses_full_srt_timeline_start_logic():

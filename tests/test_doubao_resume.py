@@ -6,8 +6,10 @@ import json
 import os
 import stat
 import sys
+import threading
 import types
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -288,3 +290,137 @@ def test_ambiguous_query_rejection_does_not_create_another_task(helper, monkeypa
         with pytest.raises(RuntimeError, match="45000001"):
             helper.transcribe_doubao_asr_v2(audio, "bigmodel", "zh")
     assert calls.count(helper.DOUBAO_ASR_V2_SUBMIT_ENDPOINT) == 1
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX checkpoint locking")
+@pytest.mark.parametrize("rejected", [False, True])
+def test_overlapping_generation_waits_for_submission(helper, monkeypatch, tmp_path, rejected):
+    audio = tmp_path / "track_001_window_0003.wav"
+    audio.write_bytes(b"same audio")
+    submitting = threading.Event()
+    waiting = threading.Event()
+    released = threading.Event()
+    calls = []
+
+    def request(endpoint, *_):
+        calls.append(endpoint)
+        if endpoint == helper.DOUBAO_ASR_V2_SUBMIT_ENDPOINT:
+            submitting.set()
+            assert waiting.wait(3)
+            if rejected:
+                raise http_error(401)
+            return "20000000", "{}", ""
+        return success()
+
+    def pause(_):
+        waiting.set()
+        assert released.wait(3)
+
+    monkeypatch.setattr(helper, "_doubao_asr_request_once", request)
+    monkeypatch.setattr(helper.time, "sleep", pause)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(helper.transcribe_doubao_asr_v2, audio, "bigmodel", "zh")
+        assert submitting.wait(3)
+        second = pool.submit(helper.transcribe_doubao_asr_v2, audio, "bigmodel", "zh")
+        try:
+            if rejected:
+                with pytest.raises(RuntimeError, match="401"):
+                    first.result(timeout=4)
+            else:
+                assert first.result(timeout=4)["text"] == "完成"
+        finally:
+            released.set()
+        if rejected:
+            with pytest.raises(RuntimeError, match="重试"):
+                second.result(timeout=4)
+        else:
+            assert second.result(timeout=4)["diagnostic"]["cache_hit"]
+    assert calls.count(helper.DOUBAO_ASR_V2_SUBMIT_ENDPOINT) == 1
+    assert calls.count(helper.DOUBAO_ASR_V2_QUERY_ENDPOINT) == (0 if rejected else 1)
+
+
+def test_confirmed_missing_task_can_be_replaced_on_retry(helper, monkeypatch, tmp_path):
+    done, missing = tmp_path / "done.wav", tmp_path / "track_003_window_0132.wav"
+    done.write_bytes(b"completed window")
+    missing.write_bytes(b"missing window")
+    args = types.SimpleNamespace(backend="doubao_asr_v2", model="bigmodel", language="zh")
+    submissions, queries = [], []
+
+    def request(endpoint, headers, *_):
+        task = headers["X-Api-Request-Id"]
+        if endpoint == helper.DOUBAO_ASR_V2_SUBMIT_ENDPOINT:
+            submissions.append(task)
+            return "20000000", "{}", ""
+        queries.append(task)
+        if len(submissions) == 2:
+            return "45000092", "{}", "missing-log"
+        return success("第一段" if len(submissions) == 1 else "第二段")
+
+    monkeypatch.setattr(helper, "_doubao_asr_request_once", request)
+    with pytest.raises(RuntimeError, match="45000092.*重试.*重新提交"):
+        helper.transcribe_v4_window_batch([done, missing], args)
+    assert len(submissions) == 2
+    assert queries.count(submissions[1]) == 3
+
+    payloads, _ = helper.transcribe_v4_window_batch([done, missing], args)
+    assert [p["text"] for p in payloads] == ["第一段", "第二段"]
+    assert payloads[0]["diagnostic"]["cache_hit"]
+    assert len(set(submissions)) == len(submissions) == 3
+    assert queries[-1] == submissions[-1]
+
+
+@pytest.mark.parametrize("intervening", ["20000001", "503"])
+def test_temporary_missing_task_keeps_original_id(helper, monkeypatch, tmp_path, intervening):
+    audio = tmp_path / "window.wav"
+    audio.write_bytes(b"audio")
+    monkeypatch.setattr(helper, "DOUBAO_ASR_V2_MAX_QUERY_ATTEMPTS", 6)
+    replies = iter(["45000092", "45000092", intervening, "45000092", "45000092", "20000000"])
+    calls = []
+
+    def request(endpoint, headers, *_):
+        calls.append((endpoint, headers["X-Api-Request-Id"]))
+        if endpoint == helper.DOUBAO_ASR_V2_SUBMIT_ENDPOINT:
+            return "20000000", "{}", ""
+        status = next(replies)
+        if status == "503":
+            raise http_error(503)
+        return success() if status == "20000000" else (status, "{}", "")
+
+    monkeypatch.setattr(helper, "_doubao_asr_request_once", request)
+    assert helper.transcribe_doubao_asr_v2(audio, "bigmodel", "zh")["text"] == "完成"
+    assert [endpoint for endpoint, _ in calls].count(helper.DOUBAO_ASR_V2_SUBMIT_ENDPOINT) == 1
+    assert len({task for _, task in calls}) == 1
+
+
+@pytest.mark.parametrize("backend", ["doubao_asr_v2", "doubao_asr"])
+@pytest.mark.parametrize("reference", ["", "演播嘉宾谈 DaVinci Resolve"])
+def test_native_hotword_payload_reaches_window_and_retry(helper, monkeypatch, tmp_path, backend, reference):
+    submitted = []
+
+    def request(endpoint, headers, body, timeout):
+        payload = json.loads(body)
+        if "request" in payload:
+            submitted.append(payload["request"])
+        return success()
+
+    monkeypatch.setattr(helper, "_doubao_asr_request_once", request)
+    entries = [{"term": "小林"}, {"term": "示例相机"}]
+    context = helper.build_hotword_context(entries, backend)
+    context = helper.generation_reference_context(reference, context, backend, {}, [])
+    args = types.SimpleNamespace(backend=backend, model="bigmodel", language="zh", hotword_context=context)
+    source = tmp_path / "clip.wav"
+    source.write_bytes(b"same clip")
+    helper.transcribe_v4_window_batch([source], args)
+    source.write_bytes(b"retry clip")
+    retry = helper.transcribe_v4_retry_audio(source, "bigmodel", "zh", backend=backend, hotword_context=context)
+    assert retry["diagnostic"]["hotword_context_status"] == "submitted"
+    assert len(submitted) == 2
+    for request_body in submitted:
+        expected = {"hotwords": [{"word": e["term"]} for e in entries]}
+        if reference:
+            expected.update(context_type="dialog_ctx", context_data=[{"text": reference}])
+        assert json.loads(request_body["corpus"]["context"]) == expected
+    # Same audio with the toggle off must use a distinct request/cache key.
+    helper.transcribe_with_backend(source, "bigmodel", "zh", backend)
+    assert len(submitted) == 3
+    assert "corpus" not in submitted[-1]
