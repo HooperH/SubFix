@@ -8,13 +8,14 @@
   "name": "SubFix v3.5.3",
   "notes": "加快「找个字幕」和「生成选区字幕」的打开速度，减少窗口跳动。有字幕缓存时可以先搜索，后台会核对当前时间线。音轨加载时即可点「生成」，插件会优先检查所选轨道，复用未变化的素材检查结果。批量替换支持逐处撤销。修复豆包标准版重复识别同一段音频时可能出现的 45000092 报错和中文乱码。",
   "releaseUrl": "https://github.com/HooperH/SubFix/releases/tag/v3.5.3",
-  "downloadUrl": "https://hooperh.github.io/SubFix/downloads/SubFix-v3.5.3-macOS.pkg",
+  "downloadUrl": "https://subfix.xiaohaoh.cn/downloads/SubFix-v3.5.3-macOS.pkg",
   "sizeBytes": 29605362,
   "update": {
-    "url": "https://hooperh.github.io/SubFix/updates/SubFix-update-v3.5.3-full.zip",
+    "url": "https://subfix.xiaohaoh.cn/updates/SubFix-update-v3.5.3-full.zip",
     "sizeBytes": 2433097,
     "sha256": "8c1bdbd5911cb2f6b7656f0ad513563b570136a6d2519c6c1442d71714981cc6",
     "fallbackUrls": [
+      "https://hooperh.github.io/SubFix/updates/SubFix-update-v3.5.3-full.zip",
       "https://github.com/HooperH/SubFix/releases/download/v3.5.3/SubFix-update-v3.5.3-full.zip"
     ]
   }
